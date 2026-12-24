@@ -4,7 +4,11 @@ from __future__ import annotations
 import json
 import logging
 
+import asyncio
+
 from aiohttp import web, WSMsgType
+
+from context_panel import CONTEXT_CSS, CONTEXT_JS, CONTEXT_NAV, CONTEXT_TABS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,12 +49,17 @@ _UI_HTML = """<!DOCTYPE html>
   #logs { background:#0b0d10; border-radius:12px; padding:10px; font:11px/1.5 monospace;
           height:170px; overflow-y:auto; white-space:pre-wrap; }
   code { background:#1b1f24; padding:2px 5px; border-radius:5px; }
+/*CTX_CSS*/
 </style></head><body>
 <h1>Smart Suggestions</h1>
 <div class="sub" id="sub"></div>
+<!--CTX_NAV-->
+<div class="tab on" id="tab-habits">
 <div class="stats" id="stats"></div>
 <div id="zones"></div>
 <h2>Logs</h2><div id="logs"></div>
+</div>
+<!--CTX_TABS-->
 <script>
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -125,7 +134,13 @@ ws.onmessage = (ev) => {
   if (msg.type === "zones") { zones = msg.zones||{}; stats = msg.stats||{}; render(); }
   if (msg.type === "log") addLog(`[${msg.level}] ${msg.message}`);
 };
+/*CTX_JS*/
 </script></body></html>"""
+
+_UI_HTML = (_UI_HTML.replace("/*CTX_CSS*/", CONTEXT_CSS)
+            .replace("<!--CTX_NAV-->", CONTEXT_NAV)
+            .replace("<!--CTX_TABS-->", CONTEXT_TABS)
+            .replace("/*CTX_JS*/", CONTEXT_JS))
 
 
 class WSServer:
@@ -136,6 +151,12 @@ class WSServer:
         self._action_handler = None
         self._clients: set[web.WebSocketResponse] = set()
         self._runner: web.AppRunner | None = None
+        self._context = None
+        self._store = None
+        self._tasks: set = set()
+
+    def register_context(self, context, store) -> None:
+        self._context, self._store = context, store
 
     def register_action_handler(self, cb) -> None:
         self._action_handler = cb
@@ -152,6 +173,15 @@ class WSServer:
         app.router.add_get("/zones", self._zones_handler)
         app.router.add_post("/action", self._action)
         app.router.add_get("/ws", self._ws)
+        app.router.add_get("/ctx/status", self._ctx_status)
+        app.router.add_get("/ctx/cards", self._ctx_cards)
+        app.router.add_post("/ctx/rate", self._ctx_rate)
+        app.router.add_get("/ctx/decisions", self._ctx_decisions)
+        app.router.add_get("/ctx/decision", self._ctx_decision)
+        app.router.add_get("/ctx/profile", self._ctx_profile)
+        app.router.add_get("/ctx/replays", self._ctx_replays)
+        app.router.add_post("/ctx/decide", self._ctx_decide)
+        app.router.add_post("/ctx/replay", self._ctx_replay)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "0.0.0.0", self._port)
@@ -175,6 +205,68 @@ class WSServer:
         if self._action_handler:
             await self._action_handler(data)
         return web.json_response({"ok": True})
+
+    # ── contextual AI (shadow review, decision log, replay) ─────────
+
+    async def _ctx_status(self, request: web.Request) -> web.Response:
+        from datetime import datetime, timezone
+        c = self._context
+        return web.json_response({
+            "enabled": c.enabled, "model": c._engine.model,
+            "daily_cap": c._daily_cap, "budget": c._budget,
+            "last_status": c.last_status,
+            "usage": await self._store.usage(datetime.now(timezone.utc)),
+        })
+
+    async def _ctx_cards(self, request: web.Request) -> web.Response:
+        mode = request.query.get("mode", "shadow")
+        if mode not in ("shadow", "replay"):
+            mode = "shadow"
+        return web.json_response({"cards": await self._store.recent_cards(mode)})
+
+    async def _ctx_rate(self, request: web.Request) -> web.Response:
+        data = await request.json()
+        try:
+            ok = await self._store.rate_card(int(data.get("card_id")), data.get("rating"))
+        except (TypeError, ValueError):
+            ok = False
+        return web.json_response({"ok": ok}, status=200 if ok else 400)
+
+    async def _ctx_decisions(self, request: web.Request) -> web.Response:
+        return web.json_response({"decisions": await self._store.recent_decisions()})
+
+    async def _ctx_decision(self, request: web.Request) -> web.Response:
+        try:
+            d = await self._store.get_decision(int(request.query.get("id", "")))
+        except ValueError:
+            d = None
+        if d is None:
+            return web.json_response({"error": "not found"}, status=404)
+        return web.json_response(d)
+
+    async def _ctx_profile(self, request: web.Request) -> web.Response:
+        return web.json_response(self._context.profile.to_dict())
+
+    async def _ctx_replays(self, request: web.Request) -> web.Response:
+        return web.json_response({"summary": await self._store.replay_summary()})
+
+    async def _ctx_decide(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            await self._context.decide_once("manual request from the panel", force=True))
+
+    async def _ctx_replay(self, request: web.Request) -> web.Response:
+        data = await request.json()
+        try:
+            hours = max(6, min(240, int(data.get("hours_back", 72))))
+            samples = int(data.get("samples", 12))
+        except (TypeError, ValueError):
+            return web.json_response({"status": "bad parameters"}, status=400)
+        model = data.get("model") or None
+        task = asyncio.get_running_loop().create_task(
+            self._context.replay(hours, samples, model))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return web.json_response({"status": "Replay started."})
 
     async def _ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()

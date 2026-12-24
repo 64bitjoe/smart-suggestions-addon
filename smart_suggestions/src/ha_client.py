@@ -78,6 +78,16 @@ class HAClient:
         self._states: dict = {}
         self._running = False
         self._last_refresh: float = 0.0
+        self._stream = None
+
+    def attach_stream(self, stream) -> None:
+        """Use a live StateStream for states; REST polling becomes the
+        fallback for when the WebSocket is down."""
+        self._stream = stream
+
+    def _stream_live(self) -> bool:
+        return bool(self._stream is not None and self._stream.connected
+                    and self._stream.get_states())
 
     async def start(self) -> None:
         if not self._token:
@@ -93,7 +103,8 @@ class HAClient:
         # Poll states frequently to keep _states fresh; only trigger Ollama
         # refresh every refresh_interval seconds.
         while self._running:
-            await self._fetch_states()
+            if not self._stream_live():
+                await self._fetch_states()
             await asyncio.sleep(POLL_INTERVAL)
 
     async def stop(self) -> None:
@@ -125,8 +136,29 @@ class HAClient:
             await self._on_states_ready(self._states)
 
     def get_states(self) -> dict:
-        """Current entity states as {entity_id: state_dict}. Kept fresh by the poller."""
+        """Current entity states as {entity_id: state_dict}. Live from the
+        state stream when connected, otherwise the last REST poll."""
+        if self._stream_live():
+            return self._stream.get_states()
         return self._states
+
+    async def get_calendar_events(self, entity_id: str, start, end) -> list[dict]:
+        """Events for one calendar entity between two aware datetimes."""
+        if not self._session:
+            return []
+        try:
+            async with self._session.get(
+                f"{self._base}/calendars/{entity_id}",
+                params={"start": start.isoformat(), "end": end.isoformat()},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status != 200:
+                    return []
+                data = await resp.json()
+                return data if isinstance(data, list) else []
+        except Exception as e:
+            _LOGGER.warning("calendar fetch %s failed: %s", entity_id, e)
+            return []
 
     async def push_sensor(self, entity_id: str, state: str, attributes: dict) -> None:
         if not self._session:

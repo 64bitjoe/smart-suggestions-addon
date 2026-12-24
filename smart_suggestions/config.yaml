@@ -1,5 +1,5 @@
 name: Smart Suggestions
-version: "4.1.1"
+version: "4.2.0"
 slug: smart_suggestions
 description: Learns your habits from HA history and offers one-tap actions, automations, and waste alerts
 url: https://github.com/64bitjoe/smart-suggestions-addon
@@ -30,6 +30,18 @@ options:
   waste_check_interval_minutes: 5
   history_days: 30
   max_now_suggestions: 5
+  context_ai_enabled: false
+  decision_model: "claude-opus-5-5"
+  decision_effort: "low"
+  shadow_interval_minutes: 20
+  daily_call_cap: 80
+  monthly_budget_usd: 30
+  profile_max_actionable: 150
+  profile_exclude_areas: []
+  profile_exclude_entities: []
+  profile_include_entities: []
+  calendars: []
+  household_notes: []
   domains:
     - light
     - switch
@@ -52,5 +64,22 @@ schema:
   waste_check_interval_minutes: int
   history_days: int
   max_now_suggestions: int
+  context_ai_enabled: bool?
+  decision_model: str?
+  decision_effort: list(low|medium|high)?
+  shadow_interval_minutes: int?
+  daily_call_cap: int?
+  monthly_budget_usd: float?
+  profile_max_actionable: int?
+  profile_exclude_areas:
+    - str
+  profile_exclude_entities:
+    - str
+  profile_include_entities:
+    - str
+  calendars:
+    - str
+  household_notes:
+    - str
   domains:
     - str

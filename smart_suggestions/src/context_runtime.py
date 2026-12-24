@@ -1,0 +1,307 @@
+"""Orchestrates contextual-AI decisions: profile, snapshot, model, validation,
+logging. Phase 1 runs in shadow mode: cards are logged and reviewed in the
+panel, never published to the dashboard."""
+from __future__ import annotations
+
+import hashlib
+import logging
+import random
+from datetime import datetime, timedelta, timezone
+
+from card_validator import validate
+from context_builder import (
+    PROMPT_VERSION, build_prefix, build_snapshot, fingerprint,
+)
+from home_profile import HomeProfile, build_profile
+from state_stream import Event
+
+_LOGGER = logging.getLogger(__name__)
+
+REPLAY_HIT_WINDOW = timedelta(minutes=15)
+REPLAY_LOOKBACK = timedelta(hours=24)
+REPLAY_MIN_SPACING = timedelta(minutes=30)
+REPLAY_MAX_SAMPLES = 40
+# service verb -> the state that shows the household did it themselves
+_TARGET_STATE = {
+    "turn_on": {"on", "playing"}, "turn_off": {"off", "standby", "idle"},
+    "media_pause": {"paused"}, "media_play": {"playing"},
+    "lock": {"locked"}, "open_cover": {"open"}, "close_cover": {"closed"},
+}
+
+
+def anyone_home(profile: HomeProfile, states: dict) -> bool:
+    if not profile.persons:
+        return True
+    return any(states.get(p, {}).get("state") == "home" for p in profile.persons)
+
+
+def score_hit(card: dict, later: list) -> int | None:
+    """1 when a suggested action's target reached the suggested state in the
+    following window, 0 when not, None when the card has nothing scoreable."""
+    scoreable = False
+    for a in card["actions"]:
+        verb = a["service"].split(".", 1)[1]
+        domain = a["entity_id"].split(".", 1)[0]
+        if domain in ("scene", "script") or verb not in _TARGET_STATE:
+            continue
+        scoreable = True
+        if any(c.entity_id == a["entity_id"] and c.state in _TARGET_STATE[verb]
+               for c in later):
+            return 1
+    return 0 if scoreable else None
+
+
+class ContextAI:
+    def __init__(self, *, opts: dict, stream, ha, store, engine, ledger,
+                 db_reader, domains: set[str], resolve_tz, get_hints=None):
+        self._opts = opts
+        self._stream = stream
+        self._ha = ha
+        self._store = store
+        self._engine = engine
+        self._ledger = ledger
+        self._db_reader = db_reader
+        self._domains = domains
+        self._resolve_tz = resolve_tz
+        self._get_hints = get_hints
+        self.enabled = bool(opts.get("context_ai_enabled", False))
+        self._daily_cap = int(opts.get("daily_call_cap", 80))
+        self._budget = float(opts.get("monthly_budget_usd", 30))
+        self.profile: HomeProfile = HomeProfile()
+        self._usage: dict[str, int] = {}
+        self._last_fingerprint = ""
+        self._replay_running = False
+        self.last_status = "not yet run"
+
+    # ── profile ─────────────────────────────────────────────────────
+
+    def set_usage(self, usage: dict[str, int]) -> None:
+        self._usage = dict(usage)
+
+    async def refresh_profile(self) -> bool:
+        if not self._stream.connected:
+            return False
+        try:
+            areas = await self._stream.command("config/area_registry/list")
+            devices = await self._stream.command("config/device_registry/list")
+            entities = await self._stream.command("config/entity_registry/list")
+        except Exception as e:
+            _LOGGER.warning("profile: registry fetch failed: %s", e)
+            return False
+        o = self._opts
+        self.profile = build_profile(
+            areas or [], devices or [], entities or [], self._stream.get_states(),
+            domains=self._domains, usage=self._usage,
+            max_actionable=int(o.get("profile_max_actionable", 150)),
+            exclude_areas=set(o.get("profile_exclude_areas") or []),
+            exclude_entities=set(o.get("profile_exclude_entities") or []),
+            include_entities=set(o.get("profile_include_entities") or []),
+            calendars=list(o.get("calendars") or []),
+        )
+        self._stream.set_watch(self.profile.watch_ids)
+        _LOGGER.info(
+            "profile: %d actionable, %d context entities across %d areas",
+            len(self.profile.actionable), len(self.profile.context),
+            len(self.profile.areas))
+        return True
+
+    # ── prompt inputs ───────────────────────────────────────────────
+
+    async def _prefix(self) -> tuple[str, str]:
+        habits: list[str] = []
+        try:
+            for r in await self._ledger.get_rows(("confirmed", "autopilot")):
+                if r["miner_type"] != "waste" and r.get("title"):
+                    habits.append(r["title"])
+        except Exception:
+            _LOGGER.exception("could not read habits for the prompt")
+        notes = [n for n in (self._opts.get("household_notes") or []) if n]
+        text = build_prefix(self.profile, notes, habits[:40])
+        return text, hashlib.sha256(text.encode()).hexdigest()[:16]
+
+    async def _feedback_lines(self) -> list[str]:
+        label = {"useful": "useful", "not_useful": "not useful", "wrong": "wrong"}
+        return [f"{r['topic_key']} (\"{r['title']}\"): rated {label[r['rating']]}"
+                for r in await self._store.recent_feedback()]
+
+    async def _calendar_lines(self, now: datetime) -> list[str]:
+        lines: list[str] = []
+        for cal in self.profile.calendars:
+            for ev in await self._ha.get_calendar_events(
+                    cal, now, now + timedelta(hours=12)):
+                start = ev.get("start", {})
+                when = start.get("dateTime") or start.get("date") or ""
+                try:
+                    when = datetime.fromisoformat(when).astimezone(now.tzinfo).strftime("%H:%M")
+                except ValueError:
+                    when = "all day"
+                lines.append(f"{when} {ev.get('summary', '(busy)')}")
+        return sorted(lines)[:10]
+
+    # ── live (shadow) decisions ─────────────────────────────────────
+
+    async def budget_block(self, now: datetime) -> str:
+        """Why a call may not be made right now, or '' when it may."""
+        if not self._engine.available:
+            return "no API key configured"
+        usage = await self._store.usage(now)
+        if usage["calls_today"] >= self._daily_cap:
+            return f"daily cap of {self._daily_cap} calls reached"
+        if usage["cost_month"] >= self._budget:
+            return f"monthly budget of ${self._budget:.2f} reached"
+        return ""
+
+    async def decide_once(self, trigger: str = "routine check", force: bool = False) -> dict:
+        """Run one shadow decision. Returns a short status dict for the panel."""
+        if not self.enabled and not force:
+            return self._status("contextual AI is switched off")
+        if not self.profile.actionable and not await self.refresh_profile():
+            return self._status("home profile not ready (HA not connected)")
+        states = self._stream.get_states()
+        now_utc = datetime.now(timezone.utc)
+        now = now_utc.astimezone(await self._resolve_tz())
+        if not force and not anyone_home(self.profile, states):
+            return self._status("nobody home")
+        fp = fingerprint(self.profile, states, now)
+        if not force and fp == self._last_fingerprint:
+            return self._status("nothing changed since the last decision")
+        block = await self.budget_block(now_utc)
+        if block:
+            return self._status(block)
+
+        prefix, prefix_hash = await self._prefix()
+        active = await self._store.active_topics("shadow", now_utc.timestamp())
+        hints = list(self._get_hints()) if self._get_hints else []
+        snapshot = build_snapshot(
+            now=now, triggers=[trigger], profile=self.profile, states=states,
+            events=self._stream.events_since(now_utc - timedelta(hours=2)),
+            calendar=await self._calendar_lines(now), hints=hints,
+            active_cards=[f"{a['topic_key']}: {a['title']}" for a in active],
+            feedback=await self._feedback_lines(),
+        )
+        result = await self._engine.decide(prefix, snapshot)
+        cards, rejections = [], []
+        if result.decision is not None:
+            cards, rejections = validate(
+                result.decision, self.profile, states,
+                suppressed=await self._store.suppressed_topics(),
+                active_topics={a["topic_key"] for a in active})
+        await self._store.save_prefix(prefix_hash, prefix, now_utc.timestamp())
+        await self._store.add_decision(
+            ts=now_utc.timestamp(), mode="shadow", moment_ts=now_utc.timestamp(),
+            triggers=[trigger], fingerprint=fp, prompt_version=PROMPT_VERSION,
+            snapshot=snapshot, result=result, cards=cards, rejections=rejections,
+            prefix_hash=prefix_hash)
+        if not result.error:
+            self._last_fingerprint = fp
+        return self._status(
+            result.error or f"{len(cards)} card(s), {len(rejections)} rejected",
+            cards=len(cards))
+
+    def _status(self, text: str, **extra) -> dict:
+        self.last_status = text
+        _LOGGER.info("context AI: %s", text)
+        return {"status": text, **extra}
+
+    # ── replay against recorder history ─────────────────────────────
+
+    async def replay(self, hours_back: int = 72, samples: int = 12,
+                     model: str | None = None, seed: int = 1) -> dict:
+        """Rebuild past moments from the recorder, ask the model what it would
+        have shown, and score each action card on whether the household did
+        that thing within 15 minutes. Attributes and who-caused-it are not in
+        the rebuilt moments, so this understates what the live engine sees."""
+        if self._replay_running:
+            return {"status": "a replay is already running"}
+        if not self.profile.actionable and not await self.refresh_profile():
+            return {"status": "home profile not ready"}
+        samples = max(1, min(REPLAY_MAX_SAMPLES, int(samples)))
+        self._replay_running = True
+        try:
+            return await self._replay(int(hours_back), samples, model, seed)
+        finally:
+            self._replay_running = False
+
+    async def _replay(self, hours_back, samples, model, seed) -> dict:
+        now_utc = datetime.now(timezone.utc)
+        tz = await self._resolve_tz()
+        since = now_utc - timedelta(hours=hours_back) - REPLAY_LOOKBACK
+        watch = self.profile.watch_ids
+        domains = sorted({e.split(".", 1)[0] for e in watch})
+        changes = [c for c in await self._db_reader.get_all_state_changes(
+            since, domains=domains, dedup_consecutive=True) if c.entity_id in watch]
+        changes.sort(key=lambda c: c.ts)
+        if not changes:
+            return {"status": "no recorder history for the profile entities"}
+
+        # Candidate moments: two minutes before something actionable changed.
+        earliest = max(changes[0].ts + timedelta(hours=2),
+                       now_utc - timedelta(hours=hours_back))
+        moments: list[datetime] = []
+        for c in changes:
+            t = c.ts - timedelta(minutes=2)
+            if (t >= earliest and t < now_utc - REPLAY_HIT_WINDOW
+                    and self.profile.is_actionable(c.entity_id)
+                    and (not moments or t - moments[-1] >= REPLAY_MIN_SPACING)):
+                moments.append(t)
+        random.Random(seed).shuffle(moments)
+        moments = sorted(moments[:samples])
+        if not moments:
+            return {"status": "not enough activity in that window to replay"}
+
+        prefix, prefix_hash = await self._prefix()
+        await self._store.save_prefix(prefix_hash, prefix, now_utc.timestamp())
+        batch = now_utc.strftime("%Y%m%d-%H%M%S")
+        total_cards = hits = scored = 0
+        for t in moments:
+            block = await self.budget_block(datetime.now(timezone.utc))
+            if block:
+                _LOGGER.warning("replay stopped early: %s", block)
+                break
+            states: dict = {}
+            for c in changes:
+                if c.ts > t:
+                    break
+                states[c.entity_id] = {
+                    "state": c.state, "attributes": {},
+                    "last_changed": c.ts.isoformat()}
+            # Entities silent for the whole lookback are assumed idle.
+            for e in self.profile.actionable + self.profile.context:
+                states.setdefault(e.entity_id, {"state": "off", "attributes": {}})
+            prev: dict[str, str] = {}
+            events: list[Event] = []
+            for c in changes:
+                if c.ts > t:
+                    break
+                old = prev.get(c.entity_id)
+                prev[c.entity_id] = c.state
+                if (old and old != c.state and c.ts >= t - timedelta(hours=2)
+                        and "unavailable" not in (old, c.state)
+                        and "unknown" not in (old, c.state)):
+                    events.append(Event(c.ts, c.entity_id, old, c.state, "device"))
+            local = t.astimezone(tz)
+            snapshot = build_snapshot(
+                now=local, triggers=["replay of a past moment"],
+                profile=self.profile, states=states, events=events)
+            result = await self._engine.decide(prefix, snapshot, model=model)
+            cards, rejections = [], []
+            if result.decision is not None:
+                cards, rejections = validate(result.decision, self.profile, states)
+                later = [c for c in changes if t < c.ts <= t + REPLAY_HIT_WINDOW]
+                for card in cards:
+                    card["hit"] = score_hit(card, later)
+                    if card["hit"] is not None:
+                        scored += 1
+                        hits += card["hit"]
+                total_cards += len(cards)
+            await self._store.add_decision(
+                ts=datetime.now(timezone.utc).timestamp(), mode="replay",
+                moment_ts=t.timestamp(), triggers=["replay"],
+                fingerprint=fingerprint(self.profile, states, local),
+                prompt_version=PROMPT_VERSION, snapshot=snapshot, result=result,
+                cards=cards, rejections=rejections, prefix_hash=prefix_hash,
+                batch=batch)
+        return self._status(
+            f"replay {batch}: {len(moments)} moments, {total_cards} cards, "
+            f"{hits}/{scored} matched what the household did",
+            batch=batch)

@@ -19,9 +19,11 @@ from action_handler import ActionHandler
 from autopilot import partition_matches, within_throttle
 from candidate import MinerType
 from context_matcher import ContextMatcher
+from context_runtime import ContextAI
+from context_store import ContextStore
+from decision_engine import DecisionEngine
 from db_reader import DbReader, StateChange
 from ha_client import HAClient
-from ha_ws import HAEventListener
 from lifecycle import passes_emerging
 from llm_describer import Describer, template_description
 from miners.cross_area import CrossAreaMiner
@@ -31,6 +33,7 @@ from miners.waste import WasteDetector
 from model_router import ModelRouter
 from pattern_ledger import PatternLedger
 from publisher import Publisher, build_payload
+from state_stream import StateStream
 from ws_server import WSServer
 
 logging.basicConfig(
@@ -43,7 +46,7 @@ _OPTIONS_FILE = "/data/options.json"
 _CARD_SRC = "/app/card/smart-suggestions-card.js"
 _CARD_DST = "/config/www/smart-suggestions-card.js"
 _RECORDER_DB = "/config/home-assistant_v2.db"
-ADDON_VERSION = "4.1.1"  # keep in sync with config.yaml
+ADDON_VERSION = "4.2.0"  # keep in sync with config.yaml
 
 # Miners emit permissively; the ledger's adaptive lifecycle decides.
 MINE_MIN_OCCURRENCES = 2
@@ -128,11 +131,26 @@ class SmartSuggestionsAddon:
         self._action_handler = ActionHandler(
             self._ledger, self._ha, self._matcher, self.refresh_publish
         )
-        self._listener = HAEventListener(
-            on_event=self._action_handler.handle,
+        self._stream = StateStream(
+            on_action=self._action_handler.handle,
             ha_url=opts.get("ha_url", ""),
             ha_token=opts.get("ha_token", ""),
         )
+        self._ha.attach_stream(self._stream)
+        self._context_store = ContextStore("/data/context.db")
+        self._engine = DecisionEngine(
+            self._anthropic,
+            model=opts.get("decision_model") or "claude-opus-5-5",
+            effort=opts.get("decision_effort") or "low",
+        )
+        self._context = ContextAI(
+            opts=opts, stream=self._stream, ha=self._ha,
+            store=self._context_store, engine=self._engine,
+            ledger=self._ledger, db_reader=self._db_reader,
+            domains=self._domains, resolve_tz=self._resolve_tz,
+            get_hints=self._hint_lines,
+        )
+        self._shadow_interval = int(opts.get("shadow_interval_minutes", 20)) * 60
         self._now_items: list[dict] = []
         self._tz: ZoneInfo | None = None
         self._waste_baselines: dict | None = None
@@ -140,6 +158,18 @@ class SmartSuggestionsAddon:
 
     async def _noop_states_ready(self, states: dict) -> None:
         return
+
+    def _hint_lines(self) -> list[str]:
+        """Habits the ledger says usually happen around now, for the prompt."""
+        return [r.get("title") or f"{r['action']} {r['entity_id']}"
+                for r in self._now_items]
+
+    async def profile_once(self) -> None:
+        await self._context.refresh_profile()
+
+    async def shadow_once(self) -> None:
+        if self._context.enabled:
+            await self._context.decide_once("routine check")
 
     async def _resolve_tz(self):
         """HA's local timezone; cached once known, system-local fallback."""
@@ -253,8 +283,11 @@ class SmartSuggestionsAddon:
             dedup_consecutive=True,
         )
         _LOGGER.info("mining: loaded %d state changes (deduped)", len(changes))
-        top = Counter(c.entity_id for c in changes).most_common(5)
-        _LOGGER.info("mining: busiest entities: %s", top)
+        usage = Counter(c.entity_id for c in changes)
+        _LOGGER.info("mining: busiest entities: %s", usage.most_common(5))
+        self._context.set_usage(usage)
+        # Re-rank the home profile now that usage is known.
+        await self._context.refresh_profile()
         if not changes:
             _LOGGER.info("mining: no history rows — skipping run")
             return
@@ -416,6 +449,11 @@ class SmartSuggestionsAddon:
                 _LOGGER.exception("%s failed", name)
             await asyncio.sleep(interval)
 
+    async def _delayed_loop(self, fn, interval: int, name: str, delay: int) -> None:
+        """Like _loop, but waits for the state stream to come up first."""
+        await asyncio.sleep(delay)
+        await self._loop(fn, interval, name)
+
     @staticmethod
     def _install_card() -> None:
         try:
@@ -426,7 +464,7 @@ class SmartSuggestionsAddon:
             _LOGGER.warning("Card install failed (%s) — see panel for manual setup", e)
 
     async def run(self) -> None:
-        _LOGGER.info("Smart Suggestions v4 starting")
+        _LOGGER.info("Smart Suggestions v%s starting", ADDON_VERSION)
         await self._ledger.init()
         wiped = await self._ledger.ensure_data_version(4)
         if wiped:
@@ -440,9 +478,11 @@ class SmartSuggestionsAddon:
         )
         if purged:
             _LOGGER.info("Purged %d junk ledger rows", purged)
+        await self._context_store.init()
         self._install_card()
 
         self._ws_server.register_action_handler(self._action_handler.handle)
+        self._ws_server.register_context(self._context, self._context_store)
         await self._ws_server.start()
 
         log_handler = _WSLogHandler(self._ws_server)
@@ -456,13 +496,16 @@ class SmartSuggestionsAddon:
         loop.create_task(self._loop(self.mine_once, self._mining_interval, "mining"))
         loop.create_task(self._loop(self.waste_once, self._waste_interval, "waste check"))
         loop.create_task(self._loop(self.match_once, 60, "context match"))
-        loop.create_task(self._listener.run())
+        loop.create_task(self._stream.run())
+        loop.create_task(self._delayed_loop(self.profile_once, 6 * 3600, "home profile", 20))
+        loop.create_task(self._delayed_loop(
+            self.shadow_once, self._shadow_interval, "context AI", 90))
 
         await self._ha.start()  # blocks forever — keeps event loop alive
 
     async def _shutdown(self) -> None:
         _LOGGER.info("Shutting down...")
-        self._listener.stop()
+        self._stream.stop()
         await self._ha.stop()
         await self._ws_server.stop()
         await self._router.close()
