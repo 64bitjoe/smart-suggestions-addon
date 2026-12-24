@@ -23,6 +23,8 @@ SENSOR_TOP = "sensor.smart_suggestions_top"
 REPUBLISH_EVERY = timedelta(minutes=10)   # REST-pushed sensors vanish on HA restart
 REFRESH_MIN_GAP = timedelta(seconds=60)
 EXPIRIES_BEFORE_COOLDOWN = 3
+BREAKER_AFTER = 3                          # consecutive failed model calls
+BREAKER_PAUSE = timedelta(minutes=30)
 REPLAY_HIT_WINDOW = timedelta(minutes=15)
 REPLAY_LOOKBACK = timedelta(hours=24)
 REPLAY_MIN_SPACING = timedelta(minutes=30)
@@ -78,6 +80,8 @@ class ContextAI:
         self._last_publish: datetime | None = None
         self._last_refresh: datetime | None = None
         self._reflected_on = ""
+        self._failures = 0
+        self._paused_until: datetime | None = None
         self._daily_cap = int(opts.get("daily_call_cap", 80))
         self._budget = float(opts.get("monthly_budget_usd", 30))
         self.profile: HomeProfile = HomeProfile()
@@ -170,6 +174,9 @@ class ContextAI:
         """Why a call may not be made right now, or '' when it may."""
         if not self._engine.available:
             return "no API key configured"
+        if self._paused_until and now < self._paused_until:
+            return ("paused after repeated model-call failures until "
+                    + self._paused_until.astimezone().strftime("%H:%M"))
         usage = await self._store.usage(now)
         if usage["calls_today"] >= self._daily_cap:
             return f"daily cap of {self._daily_cap} calls reached"
@@ -215,6 +222,7 @@ class ContextAI:
             feedback=await self._feedback_lines(),
         )
         result = await self._engine.decide(prefix, snapshot)
+        self._note_result(result)
         cards, rejections = [], []
         retire: list[str] = []
         if result.decision is not None:
@@ -408,6 +416,21 @@ class ContextAI:
             self._reflected_on = day
             await self.reflect_now()
 
+    def _note_result(self, result) -> None:
+        """Circuit breaker: stop calling after repeated failures, because a
+        call that fails after the server answered may still be billed."""
+        if result.decision is not None:
+            self._failures = 0
+            return
+        self._failures += 1
+        if self._failures >= BREAKER_AFTER:
+            self._paused_until = datetime.now(timezone.utc) + BREAKER_PAUSE
+            self._failures = 0
+            _LOGGER.error(
+                "context AI paused for %d minutes after %d failed model calls "
+                "in a row (last: %s)", BREAKER_PAUSE.seconds // 60,
+                BREAKER_AFTER, result.error)
+
     def _status(self, text: str, **extra) -> dict:
         self.last_status = text
         _LOGGER.info("context AI: %s", text)
@@ -494,6 +517,7 @@ class ContextAI:
                 now=local, triggers=["replay of a past moment"],
                 profile=self.profile, states=states, events=events)
             result = await self._engine.decide(prefix, snapshot, model=model)
+            self._note_result(result)
             cards, rejections = [], []
             if result.decision is not None:
                 cards, rejections = validate(result.decision, self.profile, states)

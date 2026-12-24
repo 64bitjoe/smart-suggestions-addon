@@ -46,7 +46,7 @@ _OPTIONS_FILE = "/data/options.json"
 _CARD_SRC = "/app/card/smart-suggestions-card.js"
 _CARD_DST = "/config/www/smart-suggestions-card.js"
 _RECORDER_DB = "/config/home-assistant_v2.db"
-ADDON_VERSION = "4.3.0"  # keep in sync with config.yaml
+ADDON_VERSION = "4.3.1"  # keep in sync with config.yaml
 
 # Miners emit permissively; the ledger's adaptive lifecycle decides.
 MINE_MIN_OCCURRENCES = 2
@@ -112,7 +112,10 @@ class SmartSuggestionsAddon:
         self._db_reader = DbReader(sqlite_path=_RECORDER_DB)
 
         key = opts.get("ai_api_key", "")
-        self._anthropic = _anthropic.AsyncAnthropic(api_key=key) if key else None
+        # One retry only: a reply that fails after the server answered is
+        # still billed, so a retry storm costs real money.
+        self._anthropic = (
+            _anthropic.AsyncAnthropic(api_key=key, max_retries=1) if key else None)
         self._router = ModelRouter(
             anthropic_client=self._anthropic,
             primary_model=opts.get("ai_model", "claude-haiku-4-5-20251001"),

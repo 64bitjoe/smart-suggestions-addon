@@ -245,3 +245,20 @@ async def test_feedback_includes_how_cards_ended(tmp_path):
     engine.dec = decision()
     await ai.decide_once(force=True)
     assert "den-movie-lighting: shown 1 times; 1 tapped" in engine.calls[-1][1]
+
+
+async def test_repeated_failures_pause_model_calls(tmp_path):
+    from decision_engine import EngineResult
+    ai, _, engine, _ = await live(tmp_path, decision())
+
+    async def failing(prefix, snapshot, model=None):
+        engine.calls.append(1)
+        return EngineResult(model="claude-opus-5-5", error="could not reach the API")
+    engine.decide = failing
+    for _ in range(3):
+        assert "could not reach" in (await ai.decide_once(force=True))["status"]
+    out = await ai.decide_once(force=True)
+    assert "paused after repeated" in out["status"] and len(engine.calls) == 3
+    ai._paused_until = datetime.now(UTC) - timedelta(seconds=1)   # pause over
+    await ai.decide_once(force=True)
+    assert len(engine.calls) == 4
