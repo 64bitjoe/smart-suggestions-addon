@@ -5,12 +5,82 @@ import json
 import logging
 
 import asyncio
+import time
+from datetime import datetime, timezone
 
 from aiohttp import web, WSMsgType
 
 from context_panel import CONTEXT_CSS, CONTEXT_JS, CONTEXT_NAV, CONTEXT_TABS
 
 _LOGGER = logging.getLogger(__name__)
+
+_CARD_ACTIONS = ("card_run", "card_dismiss", "card_rate")
+_CARD_RATINGS = ("up", "down")
+_CARD_REASONS = (None, "not_now", "never", "wrong")
+_PANEL_RATINGS = (None, "useful", "not_useful", "wrong")
+_TRIGGER_LIMIT = 100
+
+
+def _bad(message: str = "bad request") -> web.HTTPBadRequest:
+    """A 400 carrying the same JSON shape the panel's handlers return."""
+    return web.HTTPBadRequest(
+        text=json.dumps({"ok": False, "error": message, "status": message}),
+        content_type="application/json")
+
+
+async def _body(request: web.Request) -> dict:
+    """The request's JSON object; anything else is a 400, never a 500."""
+    try:
+        data = await request.json()
+    except ValueError:
+        raise _bad("body is not JSON")
+    if not isinstance(data, dict):
+        raise _bad("body is not a JSON object")
+    return data
+
+
+def _as_int(value) -> int | None:
+    """A JSON or query value as an integer SQLite can hold, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = int(value.strip())
+        except ValueError:
+            return None
+    elif isinstance(value, float):
+        if not value.is_integer():
+            return None
+        value = int(value)
+    elif not isinstance(value, int):
+        return None
+    return value if -2 ** 63 <= value < 2 ** 63 else None
+
+
+def _need_int(data: dict, key: str) -> int:
+    n = _as_int(data.get(key))
+    if n is None:
+        raise _bad(f"{key} must be an integer")
+    return n
+
+
+def _need_text(data: dict, key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise _bad(f"{key} must be a non-empty string")
+    return value
+
+
+def _need_bool(data: dict, key: str) -> bool:
+    value = data.get(key)
+    if isinstance(value, bool) or value in (0, 1):
+        return bool(value)
+    raise _bad(f"{key} must be true or false")
+
+
+def _found(ok) -> web.Response:
+    """{"ok": bool}; 404 when the thing acted on does not exist."""
+    return web.json_response({"ok": bool(ok)}, status=200 if ok else 404)
 
 _UI_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -168,7 +238,7 @@ class WSServer:
         self._stats = stats
 
     async def start(self) -> None:
-        app = web.Application()
+        app = web.Application(middlewares=[self._ctx_ready])
         app.router.add_get("/", self._ui)
         app.router.add_get("/zones", self._zones_handler)
         app.router.add_post("/action", self._action)
@@ -182,6 +252,14 @@ class WSServer:
         app.router.add_get("/ctx/replays", self._ctx_replays)
         app.router.add_post("/ctx/decide", self._ctx_decide)
         app.router.add_post("/ctx/replay", self._ctx_replay)
+        app.router.add_get("/ctx/triggers", self._ctx_triggers)
+        app.router.add_post("/ctx/card_action", self._ctx_card_action)
+        app.router.add_get("/ctx/memory", self._ctx_memory)
+        app.router.add_post("/ctx/note", self._ctx_note)
+        app.router.add_post("/ctx/note_delete", self._ctx_note_delete)
+        app.router.add_post("/ctx/note_pin", self._ctx_note_pin)
+        app.router.add_post("/ctx/suppression_clear", self._ctx_suppression_clear)
+        app.router.add_post("/ctx/reflect", self._ctx_reflect)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "0.0.0.0", self._port)
@@ -206,13 +284,23 @@ class WSServer:
             await self._action_handler(data)
         return web.json_response({"ok": True})
 
-    # ── contextual AI (shadow review, decision log, replay) ─────────
+    # ── contextual AI (cards, decision log, memory, replay) ─────────
+
+    @web.middleware
+    async def _ctx_ready(self, request: web.Request, handler):
+        """Answer ctx/ calls with a 503 until the contextual AI is registered."""
+        if request.path.startswith("/ctx/") and (
+                self._context is None or self._store is None):
+            message = "Contextual AI is not running."
+            return web.json_response(
+                {"ok": False, "error": message, "status": message}, status=503)
+        return await handler(request)
 
     async def _ctx_status(self, request: web.Request) -> web.Response:
-        from datetime import datetime, timezone
         c = self._context
         return web.json_response({
-            "enabled": c.enabled, "model": c._engine.model,
+            "enabled": c.enabled, "mode": getattr(c, "mode", "shadow"),
+            "model": c._engine.model,
             "daily_cap": c._daily_cap, "budget": c._budget,
             "last_status": c.last_status,
             "usage": await self._store.usage(datetime.now(timezone.utc)),
@@ -220,29 +308,83 @@ class WSServer:
 
     async def _ctx_cards(self, request: web.Request) -> web.Response:
         mode = request.query.get("mode", "shadow")
-        if mode not in ("shadow", "replay"):
+        if mode not in ("shadow", "replay", "live"):
             mode = "shadow"
         return web.json_response({"cards": await self._store.recent_cards(mode)})
 
     async def _ctx_rate(self, request: web.Request) -> web.Response:
-        data = await request.json()
-        try:
-            ok = await self._store.rate_card(int(data.get("card_id")), data.get("rating"))
-        except (TypeError, ValueError):
-            ok = False
+        data = await _body(request)
+        card_id, rating = _need_int(data, "card_id"), data.get("rating")
+        rating = None if rating == "" else rating
+        if rating not in _PANEL_RATINGS:
+            raise _bad("unknown rating")
+        ok = await self._store.rate_card(card_id, rating)
         return web.json_response({"ok": ok}, status=200 if ok else 400)
 
     async def _ctx_decisions(self, request: web.Request) -> web.Response:
         return web.json_response({"decisions": await self._store.recent_decisions()})
 
     async def _ctx_decision(self, request: web.Request) -> web.Response:
-        try:
-            d = await self._store.get_decision(int(request.query.get("id", "")))
-        except ValueError:
-            d = None
+        decision_id = _as_int(request.query.get("id"))
+        d = None if decision_id is None else await self._store.get_decision(decision_id)
         if d is None:
             return web.json_response({"error": "not found"}, status=404)
         return web.json_response(d)
+
+    async def _ctx_triggers(self, request: web.Request) -> web.Response:
+        gate = getattr(self._context, "gate", None)
+        log = list(getattr(gate, "log", None) or [])[-_TRIGGER_LIMIT:]
+        return web.json_response({"triggers": [
+            {k: t.get(k) for k in ("ts", "tier", "name", "result")}
+            for t in reversed(log) if isinstance(t, dict)]})
+
+    async def _ctx_card_action(self, request: web.Request) -> web.Response:
+        data = await _body(request)
+        action = data.get("action")
+        if action not in _CARD_ACTIONS:
+            raise _bad("unknown action")
+        payload = {"action": action, "card_id": _need_int(data, "card_id")}
+        if action == "card_run":
+            payload["index"] = _need_int(data, "index")
+            if payload["index"] < 0:
+                raise _bad("index must not be negative")
+        elif action == "card_rate":
+            payload["rating"], payload["reason"] = data.get("rating"), data.get("reason")
+            if (payload["rating"] not in _CARD_RATINGS
+                    or payload["reason"] not in _CARD_REASONS):
+                raise _bad("unknown rating or reason")
+        return web.json_response(
+            {"ok": bool(await self._context.handle_card_action(payload))})
+
+    async def _ctx_memory(self, request: web.Request) -> web.Response:
+        return web.json_response({
+            "notes": await self._store.list_notes(),
+            "suppressions": await self._store.list_suppressions(time.time()),
+            "stats": await self._store.topic_stats(),
+        })
+
+    async def _ctx_note(self, request: web.Request) -> web.Response:
+        text = _need_text(await _body(request), "text")
+        note_id = await self._store.add_note(text, "user", time.time())
+        if note_id is None:
+            raise _bad("text must be a non-empty string")
+        return web.json_response({"ok": True, "id": note_id})
+
+    async def _ctx_note_delete(self, request: web.Request) -> web.Response:
+        note_id = _need_int(await _body(request), "id")
+        return _found(await self._store.delete_note(note_id))
+
+    async def _ctx_note_pin(self, request: web.Request) -> web.Response:
+        data = await _body(request)
+        note_id, pinned = _need_int(data, "id"), _need_bool(data, "pinned")
+        return _found(await self._store.pin_note(note_id, pinned))
+
+    async def _ctx_suppression_clear(self, request: web.Request) -> web.Response:
+        key = _need_text(await _body(request), "key")
+        return _found(await self._store.clear_suppression(key))
+
+    async def _ctx_reflect(self, request: web.Request) -> web.Response:
+        return web.json_response(await self._context.reflect_now())
 
     async def _ctx_profile(self, request: web.Request) -> web.Response:
         return web.json_response(self._context.profile.to_dict())
@@ -255,13 +397,12 @@ class WSServer:
             await self._context.decide_once("manual request from the panel", force=True))
 
     async def _ctx_replay(self, request: web.Request) -> web.Response:
-        data = await request.json()
-        try:
-            hours = max(6, min(240, int(data.get("hours_back", 72))))
-            samples = int(data.get("samples", 12))
-        except (TypeError, ValueError):
-            return web.json_response({"status": "bad parameters"}, status=400)
+        data = await _body(request)
+        hours, samples = _as_int(data.get("hours_back", 72)), _as_int(data.get("samples", 12))
         model = data.get("model") or None
+        if hours is None or samples is None or not isinstance(model, (str, type(None))):
+            return web.json_response({"status": "bad parameters"}, status=400)
+        hours, samples = max(6, min(240, hours)), max(1, min(40, samples))
         task = asyncio.get_running_loop().create_task(
             self._context.replay(hours, samples, model))
         self._tasks.add(task)

@@ -28,7 +28,7 @@ _FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 @dataclass
 class EngineResult:
-    decision: Decision | None = None
+    decision: object | None = None   # parsed output (a Decision for decide())
     stop_reason: str = ""
     error: str = ""
     model: str = ""
@@ -65,6 +65,12 @@ class DecisionEngine:
         return self._client is not None
 
     async def decide(self, prefix: str, snapshot: str, model: str | None = None) -> EngineResult:
+        return await self.ask(prefix, snapshot, Decision, model)
+
+    async def ask(self, prefix: str, snapshot: str, output_format,
+                  model: str | None = None) -> EngineResult:
+        """One structured-output call. `result.decision` holds the parsed
+        `output_format` instance."""
         model = model or self.model
         result = EngineResult(model=model)
         if self._client is None:
@@ -79,7 +85,7 @@ class DecisionEngine:
                      "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
             messages=[{"role": "user", "content": snapshot}],
             output_config={"effort": self.effort},
-            output_format=Decision,
+            output_format=output_format,
         )
         started = time.monotonic()
         try:

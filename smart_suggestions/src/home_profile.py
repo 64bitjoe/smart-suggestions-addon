@@ -36,6 +36,7 @@ class HomeProfile:
     persons: list[str] = field(default_factory=list)
     weather: str | None = None
     calendars: list[str] = field(default_factory=list)
+    extra_watch: list[str] = field(default_factory=list)   # sun, alarm panels
 
     def __post_init__(self) -> None:
         self._by_id = {e.entity_id: e for e in self.actionable + self.context}
@@ -49,7 +50,7 @@ class HomeProfile:
 
     @property
     def watch_ids(self) -> set[str]:
-        return set(self._by_id) | set(self.persons)
+        return set(self._by_id) | set(self.persons) | set(self.extra_watch)
 
     @property
     def areas(self) -> list[str]:
@@ -180,4 +181,6 @@ def build_profile(
         actionable=actionable, context=context, persons=persons,
         weather=weather,
         calendars=[c for c in (calendars or []) if c in states],
+        extra_watch=sorted(e for e in states if e == "sun.sun"
+                           or e.startswith("alarm_control_panel.")),
     )

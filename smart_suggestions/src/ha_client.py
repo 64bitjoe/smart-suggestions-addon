@@ -174,13 +174,14 @@ class HAClient:
         except Exception as e:
             _LOGGER.warning("push_sensor %s failed: %s", entity_id, e)
 
-    async def call_service(self, domain: str, service: str, entity_id: str) -> bool:
+    async def call_service(self, domain: str, service: str, entity_id: str,
+                           data: dict | None = None) -> bool:
         if not self._session:
             return False
         try:
             async with self._session.post(
                 f"{self._base}/services/{domain}/{service}",
-                json={"entity_id": entity_id},
+                json={"entity_id": entity_id, **(data or {})},
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 return resp.status in (200, 201)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,11 +58,39 @@ CREATE TABLE IF NOT EXISTS prefixes (
     text TEXT NOT NULL,
     created REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outcomes (
+    card_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    type TEXT NOT NULL,              -- tapped|done_by_hand|dismissed|expired|retired|thumbs_up|thumbs_down
+    detail TEXT
+);
+CREATE TABLE IF NOT EXISTS suppressions (
+    key TEXT PRIMARY KEY,            -- topic_key
+    until REAL,                      -- NULL = until the user undoes it
+    strikes INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    updated REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,            -- user | reflection
+    pinned INTEGER NOT NULL DEFAULT 0,
+    created REAL NOT NULL,
+    updated REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_cards_decision ON cards(decision_id);
+CREATE INDEX IF NOT EXISTS idx_outcomes_card ON outcomes(card_id);
 CREATE INDEX IF NOT EXISTS idx_decisions_ts ON decisions(ts);
+CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status, expires);
+CREATE INDEX IF NOT EXISTS idx_cards_topic ON cards(topic_key);
 """
 
 RATINGS = {"useful", "not_useful", "wrong"}
+FINAL_STATUSES = {"tapped", "done_by_hand", "dismissed", "expired", "retired"}
+COOLDOWN_BASE = 2 * 3600          # doubles per strike
+COOLDOWN_MAX = 7 * 86400
+MAX_REFLECTION_NOTES = 40
 
 
 class ContextStore:
@@ -115,7 +144,7 @@ class ContextStore:
                      c["body"], c["reason"], c["area"], c["priority"],
                      json.dumps(c["actions"]), json.dumps(c["based_on"]),
                      moment_ts, moment_ts + c["expires_in_minutes"] * 60,
-                     mode, c.get("hit")))
+                     "active" if mode == "live" else mode, c.get("hit")))
             for r in rejections:
                 await db.execute(
                     "INSERT INTO rejections (decision_id, topic_key, reason) "
@@ -164,14 +193,196 @@ class ContextStore:
             "SELECT topic_key, title, rating, created FROM cards "
             "WHERE rating IS NOT NULL ORDER BY created DESC LIMIT ?", (limit,))
 
-    async def suppressed_topics(self) -> set[str]:
-        """Topics the user marked wrong, or not useful at least twice."""
+    async def suppressed_topics(self, now: float | None = None) -> set[str]:
+        """Topics the user marked wrong, or not useful at least twice, plus
+        anything blocked or in a cool-down at `now` (a Unix timestamp;
+        None means the current wall-clock time). Lapsed cool-downs do not
+        count."""
+        if now is None:
+            now = time.time()
         rows = await self._rows(
             "SELECT topic_key, SUM(rating = 'wrong') AS wrong, "
             "SUM(rating = 'not_useful') AS meh, SUM(rating = 'useful') AS good "
             "FROM cards WHERE rating IS NOT NULL GROUP BY topic_key")
-        return {r["topic_key"] for r in rows
-                if not r["good"] and (r["wrong"] or r["meh"] >= 2)}
+        out = {r["topic_key"] for r in rows
+               if not r["good"] and (r["wrong"] or r["meh"] >= 2)}
+        for r in await self._rows("SELECT key, until FROM suppressions"):
+            if r["until"] is None or r["until"] > now:
+                out.add(r["key"])
+        return out
+
+    # ── live cards ──────────────────────────────────────────────────
+
+    async def get_card(self, card_id: int) -> dict | None:
+        rows = await self._rows("SELECT * FROM cards WHERE id = ?", (card_id,))
+        return self._card(rows[0]) if rows else None
+
+    async def live_cards(self, now: float) -> list[dict]:
+        rows = await self._rows(
+            "SELECT * FROM cards WHERE status = 'active' AND expires > ? "
+            "ORDER BY priority, created DESC, id DESC", (now,))
+        return [self._card(r) for r in rows]
+
+    async def finish_card(self, card_id: int, status: str, now: float,
+                          detail: str | None = None) -> bool:
+        """Move an active card to a final status and record the outcome."""
+        if status not in FINAL_STATUSES:
+            return False
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute(
+                "UPDATE cards SET status = ? WHERE id = ? AND status = 'active'",
+                (status, card_id))
+            if cur.rowcount:
+                await db.execute(
+                    "INSERT INTO outcomes (card_id, ts, type, detail) VALUES (?,?,?,?)",
+                    (card_id, now, status, detail))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def add_outcome(self, card_id: int, now: float, kind: str,
+                          detail: str | None = None) -> None:
+        async with aiosqlite.connect(self._path) as db:
+            await db.execute(
+                "INSERT INTO outcomes (card_id, ts, type, detail) VALUES (?,?,?,?)",
+                (card_id, now, kind, detail))
+            await db.commit()
+
+    async def expire_due(self, now: float) -> list[dict]:
+        """Expire active cards past their time; returns the cards expired."""
+        due = await self._rows(
+            "SELECT id, topic_key FROM cards WHERE status = 'active' AND expires <= ?",
+            (now,))
+        return [c for c in due
+                if await self.finish_card(c["id"], "expired", now)]
+
+    async def retire_topics(self, topics: list[str], now: float, detail: str) -> int:
+        n = 0
+        for c in await self.live_cards(now):
+            if c["topic_key"] in topics and await self.finish_card(
+                    c["id"], "retired", now, detail):
+                n += 1
+        return n
+
+    async def recent_statuses(self, topic_key: str, limit: int = 3) -> list[str]:
+        rows = await self._rows(
+            "SELECT status FROM cards WHERE topic_key = ? AND status IN "
+            "('tapped','done_by_hand','dismissed','expired') "
+            "ORDER BY created DESC, id DESC LIMIT ?", (topic_key, limit))
+        return [r["status"] for r in rows]
+
+    async def topic_stats(self, limit: int = 20) -> list[dict]:
+        """Per topic: how live cards ended, most recently shown first."""
+        return await self._rows(
+            "SELECT topic_key, MAX(title) AS title, COUNT(*) AS shown, "
+            "SUM(status = 'tapped') AS tapped, "
+            "SUM(status = 'done_by_hand') AS done_by_hand, "
+            "SUM(status = 'dismissed') AS dismissed, "
+            "SUM(status = 'expired') AS expired, "
+            "COALESCE(SUM(rating = 'useful'), 0) AS up, "
+            "COALESCE(SUM(rating IN ('not_useful','wrong')), 0) AS down, "
+            "MAX(created) AS last_shown FROM cards "
+            "WHERE status IN ('active','tapped','done_by_hand','dismissed','expired','retired') "
+            "GROUP BY topic_key ORDER BY last_shown DESC LIMIT ?", (limit,))
+
+    # ── suppression (cool-downs and blocks) ─────────────────────────
+
+    async def strike(self, topic_key: str, now: float, source: str) -> float:
+        """Start or extend a cool-down that doubles with each strike."""
+        rows = await self._rows(
+            "SELECT strikes, until FROM suppressions WHERE key = ?", (topic_key,))
+        if rows and rows[0]["until"] is None:
+            return float("inf")          # already blocked for good
+        strikes = (rows[0]["strikes"] if rows else 0) + 1
+        until = now + min(COOLDOWN_MAX, COOLDOWN_BASE * 2 ** (strikes - 1))
+        async with aiosqlite.connect(self._path) as db:
+            await db.execute(
+                "INSERT INTO suppressions (key, until, strikes, source, updated) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
+                "until = excluded.until, strikes = excluded.strikes, "
+                "source = excluded.source, updated = excluded.updated",
+                (topic_key, until, strikes, source, now))
+            await db.commit()
+        return until
+
+    async def block(self, topic_key: str, now: float, source: str) -> None:
+        async with aiosqlite.connect(self._path) as db:
+            await db.execute(
+                "INSERT INTO suppressions (key, until, strikes, source, updated) "
+                "VALUES (?,NULL,0,?,?) ON CONFLICT(key) DO UPDATE SET "
+                "until = NULL, source = excluded.source, updated = excluded.updated",
+                (topic_key, source, now))
+            await db.commit()
+
+    async def clear_suppression(self, topic_key: str) -> bool:
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute("DELETE FROM suppressions WHERE key = ?", (topic_key,))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def list_suppressions(self, now: float) -> list[dict]:
+        return [r for r in await self._rows(
+            "SELECT key, until, strikes, source, updated FROM suppressions "
+            "ORDER BY updated DESC") if r["until"] is None or r["until"] > now]
+
+    # ── household notes ─────────────────────────────────────────────
+
+    async def list_notes(self) -> list[dict]:
+        return await self._rows(
+            "SELECT id, text, source, pinned, created, updated FROM notes "
+            "ORDER BY source = 'reflection', pinned DESC, id")
+
+    async def add_note(self, text: str, source: str, now: float) -> int | None:
+        text = " ".join((text or "").split())[:300]
+        if not text:
+            return None
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute(
+                "INSERT INTO notes (text, source, pinned, created, updated) "
+                "VALUES (?,?,?,?,?)", (text, source, 0, now, now))
+            await db.commit()
+            return cur.lastrowid
+
+    async def delete_note(self, note_id: int) -> bool:
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def pin_note(self, note_id: int, pinned: bool) -> bool:
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute(
+                "UPDATE notes SET pinned = ? WHERE id = ?", (int(pinned), note_id))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def replace_reflection_notes(self, texts: list[str], now: float) -> int:
+        """Swap the unpinned reflection notes for a new set. User notes and
+        pinned notes are never touched."""
+        keep = {n["text"] for n in await self.list_notes()
+                if n["source"] == "user" or n["pinned"]}
+        clean: list[str] = []
+        for t in texts:
+            t = " ".join((t or "").split())[:300]
+            if t and t not in keep and t not in clean:
+                clean.append(t)
+        clean = clean[:MAX_REFLECTION_NOTES]
+        async with aiosqlite.connect(self._path) as db:
+            await db.execute(
+                "DELETE FROM notes WHERE source = 'reflection' AND pinned = 0")
+            await db.executemany(
+                "INSERT INTO notes (text, source, pinned, created, updated) "
+                "VALUES (?, 'reflection', 0, ?, ?)", [(t, now, now) for t in clean])
+            await db.commit()
+        return len(clean)
+
+    async def day_cards(self, since: float) -> list[dict]:
+        """Live cards since `since` with how each ended, for reflection."""
+        return await self._rows(
+            "SELECT topic_key, title, kind, area, created, status, rating, "
+            "(SELECT detail FROM outcomes o WHERE o.card_id = cards.id "
+            " AND o.type = 'thumbs_down' ORDER BY ts DESC LIMIT 1) AS down_reason "
+            "FROM cards WHERE created >= ? AND status != 'shadow' "
+            "AND status != 'replay' ORDER BY created", (since,))
 
     async def recent_decisions(self, limit: int = 50) -> list[dict]:
         rows = await self._rows(

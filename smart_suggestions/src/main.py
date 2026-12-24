@@ -46,7 +46,7 @@ _OPTIONS_FILE = "/data/options.json"
 _CARD_SRC = "/app/card/smart-suggestions-card.js"
 _CARD_DST = "/config/www/smart-suggestions-card.js"
 _RECORDER_DB = "/config/home-assistant_v2.db"
-ADDON_VERSION = "4.2.0"  # keep in sync with config.yaml
+ADDON_VERSION = "4.3.0"  # keep in sync with config.yaml
 
 # Miners emit permissively; the ledger's adaptive lifecycle decides.
 MINE_MIN_OCCURRENCES = 2
@@ -132,7 +132,8 @@ class SmartSuggestionsAddon:
             self._ledger, self._ha, self._matcher, self.refresh_publish
         )
         self._stream = StateStream(
-            on_action=self._action_handler.handle,
+            on_action=self._on_action,
+            on_event=self._on_state_event,
             ha_url=opts.get("ha_url", ""),
             ha_token=opts.get("ha_token", ""),
         )
@@ -150,7 +151,7 @@ class SmartSuggestionsAddon:
             domains=self._domains, resolve_tz=self._resolve_tz,
             get_hints=self._hint_lines,
         )
-        self._shadow_interval = int(opts.get("shadow_interval_minutes", 20)) * 60
+        self._heartbeat = int(opts.get("heartbeat_minutes", 30)) * 60
         self._now_items: list[dict] = []
         self._tz: ZoneInfo | None = None
         self._waste_baselines: dict | None = None
@@ -164,10 +165,21 @@ class SmartSuggestionsAddon:
         return [r.get("title") or f"{r['action']} {r['entity_id']}"
                 for r in self._now_items]
 
+    async def _on_action(self, data: dict) -> None:
+        """Dashboard events: card_* go to the contextual AI, the rest to the
+        habit ledger's action handler."""
+        if str(data.get("action", "")).startswith("card_"):
+            await self._context.handle_card_action(data)
+        else:
+            await self._action_handler.handle(data)
+
+    async def _on_state_event(self, ev) -> None:
+        await self._context.on_event(ev)
+
     async def profile_once(self) -> None:
         await self._context.refresh_profile()
 
-    async def shadow_once(self) -> None:
+    async def heartbeat_once(self) -> None:
         if self._context.enabled:
             await self._context.decide_once("routine check")
 
@@ -481,7 +493,7 @@ class SmartSuggestionsAddon:
         await self._context_store.init()
         self._install_card()
 
-        self._ws_server.register_action_handler(self._action_handler.handle)
+        self._ws_server.register_action_handler(self._on_action)
         self._ws_server.register_context(self._context, self._context_store)
         await self._ws_server.start()
 
@@ -499,7 +511,11 @@ class SmartSuggestionsAddon:
         loop.create_task(self._stream.run())
         loop.create_task(self._delayed_loop(self.profile_once, 6 * 3600, "home profile", 20))
         loop.create_task(self._delayed_loop(
-            self.shadow_once, self._shadow_interval, "context AI", 90))
+            self.heartbeat_once, self._heartbeat, "context AI heartbeat", 90))
+        loop.create_task(self._delayed_loop(self._context.tick, 5, "trigger gate", 60))
+        loop.create_task(self._delayed_loop(self._context.sweep, 30, "card sweep", 60))
+        loop.create_task(self._delayed_loop(
+            self._context.maybe_reflect, 600, "nightly reflection", 120))
 
         await self._ha.start()  # blocks forever — keeps event loop alive
 

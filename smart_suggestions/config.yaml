@@ -1,5 +1,5 @@
 name: Smart Suggestions
-version: "4.2.0"
+version: "4.3.0"
 slug: smart_suggestions
 description: Learns your habits from HA history and offers one-tap actions, automations, and waste alerts
 url: https://github.com/64bitjoe/smart-suggestions-addon
@@ -31,9 +31,13 @@ options:
   history_days: 30
   max_now_suggestions: 5
   context_ai_enabled: false
+  context_ai_shadow: true
   decision_model: "claude-opus-5-5"
+  reflection_model: ""
   decision_effort: "low"
-  shadow_interval_minutes: 20
+  heartbeat_minutes: 30
+  min_decision_gap_seconds: 180
+  max_active_cards: 5
   daily_call_cap: 80
   monthly_budget_usd: 30
   profile_max_actionable: 150
@@ -65,9 +69,13 @@ schema:
   history_days: int
   max_now_suggestions: int
   context_ai_enabled: bool?
+  context_ai_shadow: bool?
   decision_model: str?
+  reflection_model: str?
   decision_effort: list(low|medium|high)?
-  shadow_interval_minutes: int?
+  heartbeat_minutes: int?
+  min_decision_gap_seconds: int?
+  max_active_cards: int?
   daily_call_cap: int?
   monthly_budget_usd: float?
   profile_max_actionable: int?

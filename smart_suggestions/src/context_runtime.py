@@ -14,9 +14,15 @@ from context_builder import (
 )
 from home_profile import HomeProfile, build_profile
 from state_stream import Event
+from trigger_gate import TriggerGate
 
 _LOGGER = logging.getLogger(__name__)
 
+SENSOR_CARDS = "sensor.smart_suggestions_cards"
+SENSOR_TOP = "sensor.smart_suggestions_top"
+REPUBLISH_EVERY = timedelta(minutes=10)   # REST-pushed sensors vanish on HA restart
+REFRESH_MIN_GAP = timedelta(seconds=60)
+EXPIRIES_BEFORE_COOLDOWN = 3
 REPLAY_HIT_WINDOW = timedelta(minutes=15)
 REPLAY_LOOKBACK = timedelta(hours=24)
 REPLAY_MIN_SPACING = timedelta(minutes=30)
@@ -65,6 +71,13 @@ class ContextAI:
         self._resolve_tz = resolve_tz
         self._get_hints = get_hints
         self.enabled = bool(opts.get("context_ai_enabled", False))
+        self.mode = "shadow" if opts.get("context_ai_shadow", True) else "live"
+        self._max_active = int(opts.get("max_active_cards", 5))
+        self.gate = TriggerGate(int(opts.get("min_decision_gap_seconds", 180)))
+        self._live: list[dict] = []           # active cards, as last published
+        self._last_publish: datetime | None = None
+        self._last_refresh: datetime | None = None
+        self._reflected_on = ""
         self._daily_cap = int(opts.get("daily_call_cap", 80))
         self._budget = float(opts.get("monthly_budget_usd", 30))
         self.profile: HomeProfile = HomeProfile()
@@ -116,13 +129,26 @@ class ContextAI:
         except Exception:
             _LOGGER.exception("could not read habits for the prompt")
         notes = [n for n in (self._opts.get("household_notes") or []) if n]
+        try:
+            notes += [n["text"] for n in await self._store.list_notes()
+                      if n["text"] not in notes]
+        except Exception:
+            _LOGGER.exception("could not read household notes")
         text = build_prefix(self.profile, notes, habits[:40])
         return text, hashlib.sha256(text.encode()).hexdigest()[:16]
 
     async def _feedback_lines(self) -> list[str]:
         label = {"useful": "useful", "not_useful": "not useful", "wrong": "wrong"}
-        return [f"{r['topic_key']} (\"{r['title']}\"): rated {label[r['rating']]}"
-                for r in await self._store.recent_feedback()]
+        lines = [f"{r['topic_key']} (\"{r['title']}\"): rated {label[r['rating']]}"
+                 for r in await self._store.recent_feedback()]
+        for t in await self._store.topic_stats(15):
+            ended = [f"{t[k] or 0} {text}" for k, text in (
+                ("tapped", "tapped"), ("done_by_hand", "done by hand anyway"),
+                ("dismissed", "dismissed"), ("expired", "ignored")) if t[k]]
+            if ended:
+                lines.append(f"{t['topic_key']}: shown {t['shown']} times; "
+                             + ", ".join(ended))
+        return lines
 
     async def _calendar_lines(self, now: datetime) -> list[str]:
         lines: list[str] = []
@@ -151,29 +177,38 @@ class ContextAI:
             return f"monthly budget of ${self._budget:.2f} reached"
         return ""
 
-    async def decide_once(self, trigger: str = "routine check", force: bool = False) -> dict:
-        """Run one shadow decision. Returns a short status dict for the panel."""
+    async def decide_once(self, trigger="routine check", force: bool = False,
+                          must_run: bool = False) -> dict:
+        """Run one decision. `force` (a person asked) skips every check but the
+        budget; `must_run` (a tier-A trigger) skips the nobody-home and
+        nothing-changed checks. Cards are published only in live mode."""
+        triggers = [trigger] if isinstance(trigger, str) else list(trigger)
         if not self.enabled and not force:
             return self._status("contextual AI is switched off")
         if not self.profile.actionable and not await self.refresh_profile():
             return self._status("home profile not ready (HA not connected)")
         states = self._stream.get_states()
         now_utc = datetime.now(timezone.utc)
+        now_ts = now_utc.timestamp()
         now = now_utc.astimezone(await self._resolve_tz())
-        if not force and not anyone_home(self.profile, states):
+        if not (force or must_run) and not anyone_home(self.profile, states):
             return self._status("nobody home")
         fp = fingerprint(self.profile, states, now)
-        if not force and fp == self._last_fingerprint:
+        if not (force or must_run) and fp == self._last_fingerprint:
             return self._status("nothing changed since the last decision")
         block = await self.budget_block(now_utc)
         if block:
             return self._status(block)
+        self.gate.mark_decision(now_utc)
 
         prefix, prefix_hash = await self._prefix()
-        active = await self._store.active_topics("shadow", now_utc.timestamp())
+        if self.mode == "live":
+            active = await self._store.live_cards(now_ts)
+        else:
+            active = await self._store.active_topics("shadow", now_ts)
         hints = list(self._get_hints()) if self._get_hints else []
         snapshot = build_snapshot(
-            now=now, triggers=[trigger], profile=self.profile, states=states,
+            now=now, triggers=triggers, profile=self.profile, states=states,
             events=self._stream.events_since(now_utc - timedelta(hours=2)),
             calendar=await self._calendar_lines(now), hints=hints,
             active_cards=[f"{a['topic_key']}: {a['title']}" for a in active],
@@ -181,22 +216,197 @@ class ContextAI:
         )
         result = await self._engine.decide(prefix, snapshot)
         cards, rejections = [], []
+        retire: list[str] = []
         if result.decision is not None:
+            retire = [t for t in result.decision.retire if isinstance(t, str)]
             cards, rejections = validate(
                 result.decision, self.profile, states,
-                suppressed=await self._store.suppressed_topics(),
-                active_topics={a["topic_key"] for a in active})
-        await self._store.save_prefix(prefix_hash, prefix, now_utc.timestamp())
+                suppressed=await self._store.suppressed_topics(now_ts),
+                active_topics={a["topic_key"] for a in active} - set(retire))
+        await self._store.save_prefix(prefix_hash, prefix, now_ts)
         await self._store.add_decision(
-            ts=now_utc.timestamp(), mode="shadow", moment_ts=now_utc.timestamp(),
-            triggers=[trigger], fingerprint=fp, prompt_version=PROMPT_VERSION,
+            ts=now_ts, mode=self.mode, moment_ts=now_ts,
+            triggers=triggers, fingerprint=fp, prompt_version=PROMPT_VERSION,
             snapshot=snapshot, result=result, cards=cards, rejections=rejections,
             prefix_hash=prefix_hash)
         if not result.error:
             self._last_fingerprint = fp
+        if self.mode == "live" and result.decision is not None:
+            if retire:
+                await self._store.retire_topics(retire, now_ts, "no longer applies")
+            await self._evict_extra(now_ts)
+            await self.publish()
         return self._status(
             result.error or f"{len(cards)} card(s), {len(rejections)} rejected",
             cards=len(cards))
+
+    # ── live cards ──────────────────────────────────────────────────
+
+    async def _evict_extra(self, now_ts: float) -> None:
+        """Keep at most max_active cards: lowest priority, then oldest, go."""
+        live = await self._store.live_cards(now_ts)     # best first
+        for card in live[self._max_active:]:
+            await self._store.finish_card(card["id"], "retired", now_ts, "made room")
+
+    @staticmethod
+    def _payload(card: dict) -> dict:
+        return {
+            "id": card["id"], "kind": card["kind"], "topic_key": card["topic_key"],
+            "title": card["title"], "body": card["body"], "reason": card["reason"],
+            "area": card["area"], "priority": card["priority"],
+            "created": card["created"], "expires": card["expires"],
+            "actions": [{"label": a["label"], "confirm": bool(a.get("confirm")),
+                         "entity_id": a["entity_id"], "service": a["service"]}
+                        for a in card["actions"]],
+        }
+
+    async def publish(self) -> None:
+        """Push the active cards to the dashboard sensors (live mode only)."""
+        now = datetime.now(timezone.utc)
+        self._live = await self._store.live_cards(now.timestamp()) if self.mode == "live" else []
+        self._last_publish = now
+        if self.mode != "live":
+            return
+        cards = [self._payload(c) for c in self._live]
+        await self._ha.push_sensor(SENSOR_CARDS, str(len(cards)), {
+            "cards": cards, "friendly_name": "Smart Suggestions: Cards"})
+        top = cards[0] if cards else {}
+        await self._ha.push_sensor(SENSOR_TOP, top.get("title", "none"), {
+            **top, "friendly_name": "Smart Suggestions: Top card"})
+
+    async def on_event(self, ev: Event) -> None:
+        """Every interesting state change: feed the gate, and notice when the
+        household does what a card suggested without tapping it."""
+        if not self.enabled:
+            return
+        self.gate.note(ev, self.profile, self._stream.get_states())
+        changed = False
+        for card in list(self._live):
+            if ev.ts.timestamp() <= card["created"]:
+                continue
+            for a in card["actions"]:
+                verb = a["service"].split(".", 1)[1]
+                if a["entity_id"] == ev.entity_id and ev.new in _TARGET_STATE.get(verb, ()):
+                    if await self._store.finish_card(
+                            card["id"], "done_by_hand", ev.ts.timestamp(), ev.entity_id):
+                        changed = True
+                    break
+        if changed:
+            await self.publish()
+
+    async def tick(self) -> None:
+        """Polled every few seconds: run a decision when the gate says so."""
+        if not self.enabled:
+            return
+        due = self.gate.take_due(datetime.now(timezone.utc))
+        if due:
+            triggers, must_run = due
+            await self.decide_once(triggers, must_run=must_run)
+
+    async def sweep(self) -> None:
+        """Expire cards, cool down ideas that keep being ignored, and
+        re-publish so the sensors survive a Home Assistant restart."""
+        if self.mode != "live" or not self.enabled:
+            return
+        now = datetime.now(timezone.utc)
+        expired = await self._store.expire_due(now.timestamp())
+        for card in expired:
+            recent = await self._store.recent_statuses(
+                card["topic_key"], EXPIRIES_BEFORE_COOLDOWN)
+            if (len(recent) == EXPIRIES_BEFORE_COOLDOWN
+                    and all(s == "expired" for s in recent)):
+                await self._store.strike(card["topic_key"], now.timestamp(), "ignored")
+        stale = self._last_publish is None or now - self._last_publish >= REPUBLISH_EVERY
+        if expired or stale:
+            await self.publish()
+
+    async def handle_card_action(self, data: dict) -> bool:
+        """A tap on a card: run, dismiss, rate or refresh."""
+        action = data.get("action")
+        now = datetime.now(timezone.utc)
+        now_ts = now.timestamp()
+        if action == "card_refresh":
+            if self._last_refresh and now - self._last_refresh < REFRESH_MIN_GAP:
+                return False
+            self._last_refresh = now
+            self.gate.request("someone asked for a refresh on the dashboard", now)
+            return True
+        try:
+            card = await self._store.get_card(int(data.get("card_id")))
+        except (TypeError, ValueError):
+            return False
+        if card is None:
+            return False
+        topic = card["topic_key"]
+        ok = False
+        if action == "card_run":
+            try:
+                act = card["actions"][int(data.get("index", 0))]
+            except (IndexError, TypeError, ValueError):
+                return False
+            if card["status"] != "active" or card["expires"] <= now_ts:
+                return False
+            if not self.profile.is_actionable(act["entity_id"]):
+                _LOGGER.warning("card %s: %s is no longer actionable",
+                                card["id"], act["entity_id"])
+                return False
+            # Mark first: the resulting state change must not read as "done by hand".
+            if not await self._store.finish_card(card["id"], "tapped", now_ts, act["label"]):
+                return False
+            domain, service = act["service"].split(".", 1)
+            ok = await self._ha.call_service(
+                domain, service, act["entity_id"], act.get("data") or None)
+            if not ok:
+                await self._store.add_outcome(card["id"], now_ts, "service_failed",
+                                              act["service"])
+        elif action == "card_dismiss":
+            ok = await self._store.finish_card(card["id"], "dismissed", now_ts)
+            if ok:
+                await self._store.strike(topic, now_ts, "dismissed")
+        elif action == "card_rate":
+            rating, reason = data.get("rating"), data.get("reason")
+            if rating == "up":
+                ok = await self._store.rate_card(card["id"], "useful")
+                await self._store.add_outcome(card["id"], now_ts, "thumbs_up")
+            elif rating == "down" and reason in ("not_now", "never", "wrong"):
+                ok = True
+                await self._store.add_outcome(card["id"], now_ts, "thumbs_down", reason)
+                if reason == "not_now":
+                    await self._store.strike(topic, now_ts, "not now")
+                else:
+                    await self._store.rate_card(
+                        card["id"], "wrong" if reason == "wrong" else "not_useful")
+                    await self._store.block(topic, now_ts, reason)
+                await self._store.finish_card(card["id"], "dismissed", now_ts, reason)
+        else:
+            return False
+        await self.publish()
+        return ok
+
+    # ── nightly reflection ──────────────────────────────────────────
+
+    async def reflect_now(self) -> dict:
+        from reflection import run_reflection
+        now = datetime.now(timezone.utc)
+        block = await self.budget_block(now)
+        if block:
+            return self._status(f"reflection skipped: {block}")
+        out = await run_reflection(
+            store=self._store, engine=self._engine, profile=self.profile,
+            db_reader=self._db_reader, now=now, tz=await self._resolve_tz(),
+            model=self._opts.get("reflection_model") or None)
+        self._status(out.get("status", "reflection finished"))
+        return out
+
+    async def maybe_reflect(self) -> None:
+        """Called on a slow loop: reflect once a night, around 03:00 local."""
+        if not self.enabled or self.mode != "live":
+            return
+        local = datetime.now(timezone.utc).astimezone(await self._resolve_tz())
+        day = local.strftime("%Y-%m-%d")
+        if local.hour == 3 and self._reflected_on != day:
+            self._reflected_on = day
+            await self.reflect_now()
 
     def _status(self, text: str, **extra) -> dict:
         self.last_status = text

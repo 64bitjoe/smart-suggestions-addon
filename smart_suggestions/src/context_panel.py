@@ -1,5 +1,5 @@
-"""Panel markup and script for the contextual-AI tabs (shadow review,
-decision log, home profile). Inserted into the ingress page by ws_server."""
+"""Panel markup and script for the contextual-AI tabs (cards, decision log,
+replay, memory, home profile). Inserted into the ingress page by ws_server."""
 
 CONTEXT_CSS = r"""
   nav { display:flex; gap:6px; margin:10px 0 16px; flex-wrap:wrap; }
@@ -14,7 +14,11 @@ CONTEXT_CSS = r"""
   .pill { display:inline-block; background:#2b3138; border-radius:8px; padding:3px 8px;
           font-size:.75em; margin:6px 4px 0 0; }
   .rate { margin-top:8px; display:flex; gap:4px; flex-wrap:wrap; }
-  .rate button.sel { background:#2f6fed; color:#fff; }
+  .rate button.sel, .btns button.sel { background:#2f6fed; color:#fff; }
+  .acts { margin-top:8px; display:flex; gap:4px; flex-wrap:wrap; }
+  .pill.st-active { color:#2f6fed; } .pill.st-tapped, .pill.st-done_by_hand { color:#5fbf77; }
+  .pill.st-dismissed { color:#e06c75; }
+  .scroll { max-height:240px; overflow:auto; margin-bottom:6px; }
   .hit1 { color:#5fbf77; } .hit0 { color:#e06c75; }
   table { width:100%; border-collapse:collapse; font-size:.8em; }
   th { text-align:left; color:#9aa0a6; font-weight:500; padding:4px 6px; }
@@ -26,6 +30,7 @@ CONTEXT_CSS = r"""
   input, select { background:#1b1f24; color:#e8eaed; border:1px solid #2b3138;
                   border-radius:8px; padding:6px 8px; font:inherit; font-size:.8em; }
   input[type=number] { width:70px; }
+  input[type=text] { flex:1; min-width:180px; }
   .note { color:#9aa0a6; font-size:.8em; margin:4px 0 12px; }
   .err { color:#e06c75; }
 """
@@ -33,23 +38,28 @@ CONTEXT_CSS = r"""
 CONTEXT_NAV = r"""
 <nav id="nav">
   <button data-tab="habits" class="on">Habits</button>
-  <button data-tab="shadow">Shadow cards</button>
+  <button data-tab="cards">Cards</button>
   <button data-tab="decisions">Decisions</button>
   <button data-tab="replay">Replay</button>
+  <button data-tab="memory">Memory</button>
   <button data-tab="profile">Home profile</button>
 </nav>
 """
 
 CONTEXT_TABS = r"""
-<div class="tab" id="tab-shadow">
+<div class="tab" id="tab-cards">
   <div class="stats" id="ctx-stats"></div>
   <div class="row"><button class="pri" onclick="decideNow()">Decide now</button>
     <span class="note" id="ctx-status"></span></div>
-  <div class="note">Shadow mode: these are cards the AI would have shown. Nothing here
-    reaches your dashboard. Rate them so we can tell whether it is useful.</div>
-  <div id="shadow-cards"></div>
+  <div class="note" id="ctx-mode-note"></div>
+  <div id="ctx-cards"></div>
 </div>
 <div class="tab" id="tab-decisions">
+  <h2>Recent triggers</h2>
+  <div class="note">What woke the AI up, newest first, and what came of it.</div>
+  <div class="scroll"><table><thead><tr><th>When</th><th>Tier</th><th>What</th><th>Result</th>
+    </tr></thead><tbody id="trig-rows"></tbody></table></div>
+  <h2>Decisions</h2>
   <div class="note">Every model call, newest first. Click a row to see exactly what the
     model was given and what it returned.</div>
   <table><thead><tr><th>When</th><th>Mode</th><th>Model</th><th>Cards</th><th>Rejected</th>
@@ -71,6 +81,26 @@ CONTEXT_TABS = r"""
     <th>Matched</th><th>Cost</th></tr></thead><tbody id="rp-rows"></tbody></table>
   <h2>Replay cards</h2><div id="replay-cards"></div>
 </div>
+<div class="tab" id="tab-memory">
+  <h2>Notes</h2>
+  <div class="note">Short facts about the household that the model reads with every
+    decision. Yours are never rewritten. Learned notes are refreshed by the nightly
+    reflection unless you pin them.</div>
+  <div id="mem-notes"></div>
+  <div class="row"><input type="text" id="note-text" maxlength="300"
+      placeholder="Add a note, e.g. never suggest anything in the guest room">
+    <button class="pri" id="note-add">Add</button></div>
+  <div class="row"><button id="reflect-btn">Reflect now</button>
+    <span class="note" id="mem-status"></span></div>
+  <h2>Suppressed topics</h2>
+  <div class="note">Topics the AI is holding back, because of a cool-down or because you
+    said "never".</div>
+  <div id="mem-supp"></div>
+  <h2>How cards ended</h2>
+  <table><thead><tr><th>Topic</th><th>Shown</th><th>Tapped</th><th>Done by hand</th>
+    <th>Dismissed</th><th>Ignored</th><th>👍</th><th>👎</th></tr></thead>
+    <tbody id="mem-stats"></tbody></table>
+</div>
 <div class="tab" id="tab-profile">
   <div class="note">What the model knows about the house. Entities marked "act" can appear
     in card buttons; "sense" entities are read only. Adjust with the
@@ -91,45 +121,83 @@ document.querySelectorAll("#nav button").forEach((b) => b.onclick = () => {
   document.querySelectorAll("#nav button").forEach((x) => x.classList.toggle("on", x === b));
   document.querySelectorAll(".tab").forEach((t) =>
     t.classList.toggle("on", t.id === "tab-" + b.dataset.tab));
-  ({shadow: loadShadow, decisions: loadDecisions, replay: loadReplay,
+  ({cards: loadCards, decisions: loadDecisions, replay: loadReplay, memory: loadMemory,
     profile: loadProfile}[b.dataset.tab] || (() => {}))();
 });
 
+const STATUS_LABELS = {active: "active", tapped: "tapped", done_by_hand: "done by hand",
+  dismissed: "dismissed", expired: "expired", retired: "retired"};
+const SHADOW_NOTE = "Shadow mode: these are cards the AI would have shown. Nothing here " +
+  "reaches your dashboard. Rate them so we can tell whether it is useful.";
+const LIVE_NOTE = "Live: these cards are on your dashboard.";
+let shownCards = {};
+
 function cardHtml(c, rateable) {
+  const id = Number(c.id);
   const acts = (c.actions || []).map((a) =>
     `<span class="pill">${esc(a.label)} → ${esc(a.service)} ${esc(a.entity_id)}` +
     `${Object.keys(a.data || {}).length ? " " + esc(JSON.stringify(a.data)) : ""}` +
     `${a.confirm ? " (confirm)" : ""}</span>`).join("");
   const hit = c.hit === 1 ? `<span class="pill hit1">they did this</span>`
     : c.hit === 0 ? `<span class="pill hit0">they did not do this</span>` : "";
+  const status = STATUS_LABELS[c.status]
+    ? `<span class="pill st-${esc(c.status)}">${STATUS_LABELS[c.status]}</span>` : "";
+  const usable = rateable && c.status === "active" && c.expires * 1000 > Date.now();
+  const run = usable ? `<div class="acts">` + (c.actions || []).map((a, i) =>
+      `<button class="pri" onclick="runCard(${id}, ${i})">${esc(a.label)}</button>`).join("") +
+    `<button onclick="dismissCard(${id})">Dismiss</button></div>` : "";
   const rate = rateable ? `<div class="rate">` + [["useful","Useful"],["not_useful","Not useful"],
     ["wrong","Wrong"]].map(([v, l]) => `<button class="${c.rating === v ? "sel" : ""}"
-      onclick="rate(${c.id}, '${c.rating === v ? "" : v}')">${l}</button>`).join("") + `</div>` : "";
-  return `<div class="card"><div class="kind ${esc(c.kind)}">${esc(c.kind.replace("_", " "))}
-      · P${c.priority}${c.area ? " · " + esc(c.area) : ""} · ${when(c.created)}
+      onclick="rate(${id}, '${c.rating === v ? "" : v}')">${l}</button>`).join("") + `</div>` : "";
+  return `<div class="card"><div class="kind ${esc(c.kind)}">${esc(String(c.kind).replace("_", " "))}
+      · P${esc(c.priority)}${c.area ? " · " + esc(c.area) : ""} · ${when(c.created)}
       · ${esc(c.model || "")}</div>
     <div class="title">${esc(c.title)}</div><div class="desc">${esc(c.body)}</div>
-    <div class="why">${esc(c.reason)}</div>${acts}${hit}${rate}</div>`;
+    <div class="why">${esc(c.reason)}</div>${acts}${status}${hit}${run}${rate}</div>`;
 }
-async function loadShadow() {
+async function loadCards() {
   const s = await getJSON("ctx/status");
-  $("ctx-stats").innerHTML = [[s.enabled ? "on" : "off", "Contextual AI"], [s.model, "Model"],
+  const live = s.mode === "live";
+  $("ctx-stats").innerHTML = [[s.enabled ? "on" : "off", "Contextual AI"],
+    [live ? "live" : "shadow", "Mode"], [s.model, "Model"],
     [s.usage.calls_today + " / " + s.daily_cap, "Calls today"],
     ["$" + s.usage.cost_month.toFixed(2) + " / $" + s.budget, "Est. spend this month"]]
     .map(([v, l]) => `<div class="stat"><b style="font-size:1em">${esc(v)}</b><span>${l}</span></div>`).join("");
   $("ctx-status").textContent = "Last: " + s.last_status;
-  const cards = (await getJSON("ctx/cards?mode=shadow")).cards;
-  $("shadow-cards").innerHTML = cards.length ? cards.map((c) => cardHtml(c, true)).join("")
-    : `<div class="empty">No shadow cards yet.${s.enabled ? "" :
+  $("ctx-mode-note").textContent = live ? LIVE_NOTE : SHADOW_NOTE;
+  const cards = (await getJSON("ctx/cards?mode=" + (live ? "live" : "shadow"))).cards;
+  shownCards = {};
+  cards.forEach((c) => { shownCards[c.id] = c; });
+  $("ctx-cards").innerHTML = cards.length ? cards.map((c) => cardHtml(c, true)).join("")
+    : `<div class="empty">No ${live ? "live" : "shadow"} cards yet.${s.enabled ? "" :
        " Turn on context_ai_enabled in the add-on options, or press Decide now."}</div>`;
 }
-async function rate(id, rating) { await postJSON("ctx/rate", {card_id: id, rating: rating || null}); loadShadow(); }
+async function rate(id, rating) { await postJSON("ctx/rate", {card_id: id, rating: rating || null}); loadCards(); }
+async function cardAction(payload) {
+  const r = await postJSON("ctx/card_action", payload);
+  await loadCards();
+  if (!r.ok) $("ctx-status").textContent = "That card could not be changed; it may have ended already.";
+}
+function runCard(id, index) {
+  const a = ((shownCards[id] || {}).actions || [])[index];
+  if (!a || (a.confirm && !confirm(a.label + "?"))) return;
+  cardAction({action: "card_run", card_id: id, index: index});
+}
+function dismissCard(id) { cardAction({action: "card_dismiss", card_id: id}); }
 async function decideNow() {
   $("ctx-status").textContent = "Asking the model…";
   const r = await postJSON("ctx/decide");
-  $("ctx-status").textContent = r.status; loadShadow();
+  await loadCards();
+  $("ctx-status").textContent = r.status;
+}
+async function loadTriggers() {
+  const rows = (await getJSON("ctx/triggers")).triggers;
+  $("trig-rows").innerHTML = rows.map((t) => `<tr><td>${when(t.ts)}</td><td>${esc(t.tier)}</td>
+    <td>${esc(t.name)}</td><td>${esc(t.result)}</td></tr>`).join("")
+    || `<tr><td colspan="4" class="empty">No triggers yet.</td></tr>`;
 }
 async function loadDecisions() {
+  loadTriggers();
   const rows = (await getJSON("ctx/decisions")).decisions;
   $("dec-rows").innerHTML = rows.map((d) => `<tr class="click" onclick="showDecision(${d.id})">
     <td>${when(d.moment_ts)}</td><td>${esc(d.mode)}</td><td>${esc(d.model)}</td>
@@ -166,6 +234,61 @@ async function runReplay() {
     samples: +$("rp-samples").value, model: $("rp-model").value || null});
   alert(r.status + "\nProgress appears in the log on the Habits tab; reopen this tab when it finishes.");
 }
+async function loadMemory() {
+  const m = await getJSON("ctx/memory");
+  $("mem-notes").innerHTML = m.notes.map((n) => `<div class="item"><div class="t">
+      <div class="title">${esc(n.text)}</div>
+      <div class="meta">${n.source === "user" ? "yours" : "learned"} · ${when(n.updated)}${n.pinned ? " · pinned" : ""}</div>
+    </div><div class="btns">
+      <button class="${n.pinned ? "sel" : ""}" data-act="pin" data-id="${Number(n.id)}"
+        data-pinned="${n.pinned ? 1 : 0}">${n.pinned ? "Pinned" : "Pin"}</button>
+      <button data-act="del" data-id="${Number(n.id)}">Delete</button></div></div>`).join("")
+    || `<div class="empty">No notes yet.</div>`;
+  $("mem-supp").innerHTML = m.suppressions.map((s) => `<div class="item"><div class="t">
+      <div class="title">${esc(s.key)}</div>
+      <div class="meta">${s.until ? "until " + when(s.until) : "until you undo it"}
+        · ${Number(s.strikes) || 0} strike${Number(s.strikes) === 1 ? "" : "s"} · ${esc(s.source)}</div>
+    </div><div class="btns"><button class="undo" data-act="unsuppress"
+      data-key="${esc(s.key)}">Undo</button></div></div>`).join("")
+    || `<div class="empty">Nothing is suppressed.</div>`;
+  const n = (v) => Number(v) || 0;
+  $("mem-stats").innerHTML = m.stats.map((t) => `<tr><td>${esc(t.title || t.topic_key)}</td>
+    <td>${n(t.shown)}</td><td>${n(t.tapped)}</td><td>${n(t.done_by_hand)}</td>
+    <td>${n(t.dismissed)}</td><td>${n(t.expired)}</td><td>${n(t.up)}</td><td>${n(t.down)}</td></tr>`).join("")
+    || `<tr><td colspan="8" class="empty">No live cards yet.</td></tr>`;
+}
+async function addNote() {
+  const text = $("note-text").value.trim();
+  if (!text) return;
+  const r = await postJSON("ctx/note", {text: text});
+  if (r.ok) $("note-text").value = "";
+  $("mem-status").textContent = r.ok ? "" : "Could not add that note.";
+  loadMemory();
+}
+async function reflectNow() {
+  $("reflect-btn").disabled = true;
+  $("mem-status").textContent = "Reflecting…";
+  try {
+    const r = await postJSON("ctx/reflect");
+    await loadMemory();
+    $("mem-status").textContent = r.status || "Done.";
+  } catch (e) {
+    $("mem-status").textContent = "Reflection failed.";
+  } finally { $("reflect-btn").disabled = false; }
+}
+$("note-add").addEventListener("click", addNote);
+$("note-text").addEventListener("keydown", (e) => { if (e.key === "Enter") addNote(); });
+$("reflect-btn").addEventListener("click", reflectNow);
+$("tab-memory").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-act]");
+  if (!b) return;
+  const d = b.dataset;
+  if (d.act === "pin") await postJSON("ctx/note_pin", {id: +d.id, pinned: d.pinned !== "1"});
+  else if (d.act === "del") await postJSON("ctx/note_delete", {id: +d.id});
+  else if (d.act === "unsuppress") await postJSON("ctx/suppression_clear", {key: d.key});
+  else return;
+  loadMemory();
+});
 async function loadProfile() {
   const p = await getJSON("ctx/profile");
   $("profile").innerHTML = `<div class="note">${p.counts.actionable} actionable and

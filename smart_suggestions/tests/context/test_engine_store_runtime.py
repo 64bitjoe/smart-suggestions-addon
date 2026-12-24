@@ -220,7 +220,9 @@ class FakeEngine:
 
     async def decide(self, prefix, snapshot, model=None):
         self.calls.append((prefix, snapshot, model))
-        return result(self.dec.cards, model=model or self.model)
+        r = result(model=model or self.model)
+        r.decision = self.dec
+        return r
 
 
 class FakeLedger:

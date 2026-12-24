@@ -580,35 +580,39 @@ Existing options stay. `ai_model` is kept for ledger descriptions until Phase 5.
 
 ## 14. Build status (2026-12-24)
 
-Built on `feature/v5-contextual-ai`, not yet committed, pushed or installed:
+Built on `feature/v5-contextual-ai` as add-on v4.3.0. Not installed; never run against the real Home Assistant or the real Anthropic API.
 
-| Plan item | State |
-|---|---|
-| StateStream replacing the 30 s poll (REST poll kept as fallback when the WebSocket is down) | Built, tested |
-| HomeProfile from the registries, ranked by recorder activity | Built, tested |
-| `context.db` decision log | Built, tested |
-| ContextBuilder, card schema, DecisionEngine, CardValidator | Built, tested with a fake API client |
-| Shadow mode on a timer, plus "Decide now" | Built, tested |
-| Replay against recorder history with hit scoring and per-model comparison | Built, tested |
-| Panel tabs: Shadow cards, Decisions, Replay, Home profile | Built; script syntax-checked and every endpoint exercised |
-| Config options and pinned dependencies | Done |
+| Phase | Item | State |
+|---|---|---|
+| 0 | StateStream replacing the 30 s poll (REST poll kept as fallback) | Built, tested |
+| 0 | HomeProfile from the registries, ranked by recorder activity | Built, tested |
+| 0 | `context.db`, config options, pinned dependencies | Done |
+| 1 | ContextBuilder, card schema, DecisionEngine, CardValidator | Built, tested with a fake API client |
+| 1 | Shadow mode, "Decide now", replay with hit scoring | Built, tested |
+| 2 | TriggerGate (tiers A and B, settle window, minimum gap, trigger log) | Built, tested |
+| 2 | Live cards: store, expiry sweep, eviction, publish to `sensor.smart_suggestions_cards` and `_top`, re-publish every 10 min | Built, tested |
+| 2 | Dashboard card v3: AI zone, confirm step, thumbs, dismiss, `area` / `max` / `kinds` / `compact` options | Built; logic tested in Node, not in a browser |
+| 2 | Tap handling, outcomes, budget stop | Built, tested |
+| 3 | Done-by-hand detection, cool-downs, "never this" blocks, acceptance stats in the prompt | Built, tested |
+| 3 | Nightly reflection and household notes; Memory tab | Built, tested |
+| 3 | `routine` cards handing off to the automation builder | Not built: routine cards behave as action cards |
+| 4, 5 | Notifications, briefing, real entities, simplification | Not started |
+
+Switches: `context_ai_enabled` (default off) turns the whole thing on; `context_ai_shadow` (default on) keeps cards off the dashboard. The trigger gate runs in both modes so shadow reflects what live would do.
 
 Differences from the plan above:
 
-- Profile overrides are add-on options (`profile_exclude_areas`, `profile_exclude_entities`, `profile_include_entities`), not panel controls. The panel shows the profile read-only.
-- Household notes are an add-on option (`household_notes`) for now; the editable Memory tab arrives with Phase 3.
-- Replay rebuilds moments without attributes (brightness, media title) or who caused a change, because the recorder reader does not load them. Replay therefore understates what the live engine sees.
-- A topic rated "wrong" once, or "not useful" twice with no "useful", is suppressed already. Full cool-downs are Phase 3.
-- Version is 4.2.0, not 5.0.0, because nothing on the dashboard changes until Phase 2.
+- Profile overrides are add-on options (`profile_exclude_areas`, `profile_exclude_entities`, `profile_include_entities`). The panel shows the profile read-only.
+- Replay rebuilds moments without attributes (brightness, media title) or who caused a change, so it understates what the live engine sees.
+- Reflection's "things done by hand" comes from the recorder, which cannot tell a person from an automation; the prompt says so.
+- Cool-downs are keyed by topic only, not by topic and part of day.
+- Tier A does not yet include calendar events starting soon or rain with a window open.
+- The heartbeat is one option (`heartbeat_minutes`, default 30) for both modes.
+- ContextMatcher still publishes the legacy "now" zone; the card can hide legacy zones with `show_legacy_zones: false`.
 
 Not yet done from Phase 0, because they change the live system or shared history:
 
 - Removing the duplicate card from the HACS integration.
 - Archiving the stale `v4` branches.
-- Checking recorder retention and human-versus-automation attribution in the recorder.
+- Checking recorder retention.
 - Starting the add-on.
-
-Not verified:
-
-- No request has been sent to the real Anthropic API. The request shape is checked against the installed SDK (2.25.0) and the schema converts cleanly, but the first live call is the real test.
-- Nothing has run against the real Home Assistant. The registry commands and the profile size on 4,530 entities are untested there.
