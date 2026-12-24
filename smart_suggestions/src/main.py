@@ -46,7 +46,7 @@ _OPTIONS_FILE = "/data/options.json"
 _CARD_SRC = "/app/card/smart-suggestions-card.js"
 _CARD_DST = "/config/www/smart-suggestions-card.js"
 _RECORDER_DB = "/config/home-assistant_v2.db"
-ADDON_VERSION = "4.3.1"  # keep in sync with config.yaml
+ADDON_VERSION = "4.4.0"  # keep in sync with config.yaml
 
 # Miners emit permissively; the ledger's adaptive lifecycle decides.
 MINE_MIN_OCCURRENCES = 2
@@ -512,7 +512,7 @@ class SmartSuggestionsAddon:
         loop.create_task(self._loop(self.waste_once, self._waste_interval, "waste check"))
         loop.create_task(self._loop(self.match_once, 60, "context match"))
         loop.create_task(self._stream.run())
-        loop.create_task(self._delayed_loop(self.profile_once, 6 * 3600, "home profile", 20))
+        loop.create_task(self._delayed_loop(self.profile_once, 3600, "home profile", 20))
         loop.create_task(self._delayed_loop(
             self.heartbeat_once, self._heartbeat, "context AI heartbeat", 90))
         loop.create_task(self._delayed_loop(self._context.tick, 5, "trigger gate", 60))

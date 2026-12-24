@@ -33,6 +33,11 @@ CONTEXT_CSS = r"""
   input[type=text] { flex:1; min-width:180px; }
   .note { color:#9aa0a6; font-size:.8em; margin:4px 0 12px; }
   .err { color:#e06c75; }
+  .desc .pill { margin-top:0; padding:1px 7px; cursor:help; }
+  .pill.auto { color:#9b6bff; }
+  details { margin-top:14px; }
+  details summary { cursor:pointer; font-size:.78em; text-transform:uppercase;
+                    letter-spacing:.08em; color:#9aa0a6; margin-bottom:6px; }
 """
 
 CONTEXT_NAV = r"""
@@ -291,12 +296,29 @@ $("tab-memory").addEventListener("click", async (e) => {
 });
 async function loadProfile() {
   const p = await getJSON("ctx/profile");
-  $("profile").innerHTML = `<div class="note">${p.counts.actionable} actionable and
-    ${p.counts.context} context entities. People: ${esc(p.persons.join(", ") || "none")}.
-    Weather: ${esc(p.weather || "none")}. Calendars: ${esc(p.calendars.join(", ") || "none opted in")}.</div>` +
-    p.areas.map((a) => `<h2>${esc(a.area)}</h2>` +
-      a.actionable.map((e) => `<div class="desc">act · <code>${esc(e.entity_id)}</code> ${esc(e.name)}</div>`).join("") +
+  const c = p.counts || {};
+  const wiring = p.wiring || {};
+  const pills = (e) => {
+    const m = e.members || [], by = e.automated_by || [];
+    return (m.length ? ` <span class="pill" title="${esc(m.join(", "))}">group of ${m.length}</span>` : "") +
+      (by.length ? ` <span class="pill auto" title="${esc(by.join(", "))}">automated</span>` : "");
+  };
+  const lines = (title, rows) => (rows || []).length
+    ? `<details><summary>${title} (${rows.length})</summary>` +
+      rows.map((l) => `<div class="desc">${esc(l)}</div>`).join("") + `</details>` : "";
+  $("profile").innerHTML = `<div class="note">${esc(c.actionable ?? 0)} actionable and
+    ${esc(c.context ?? 0)} context entities` +
+    (c.groups != null ? `, ${esc(c.groups)} group${c.groups === 1 ? "" : "s"}` : "") +
+    (c.automations != null ? `, ${esc(c.automations)} automation${c.automations === 1 ? "" : "s"}` : "") +
+    `. People: ${esc((p.persons || []).join(", ") || "none")}.
+    Weather: ${esc(p.weather || "none")}. Calendars: ${esc((p.calendars || []).join(", ") || "none opted in")}.</div>` +
+    ((p.areas || []).map((a) => `<h2>${esc(a.area)}</h2>` +
+      a.actionable.map((e) => `<div class="desc">act · <code>${esc(e.entity_id)}</code> ${esc(e.name)}${pills(e)}</div>`).join("") +
       a.context.map((e) => `<div class="desc">sense · <code>${esc(e.entity_id)}</code> ${esc(e.name)} (${esc(e.device_class)})</div>`).join("")
-    ).join("") || `<div class="empty">Profile not built yet.</div>`;
+    ).join("") || `<div class="empty">Profile not built yet.</div>`) +
+    ((p.helpers || []).length ? `<h2>Modes and helpers</h2>` + p.helpers.map((h) =>
+      `<div class="desc"><code>${esc(h.entity_id)}</code> ${esc(h.name)}</div>`).join("") : "") +
+    lines("What the house already does by itself", wiring.automations) +
+    lines("What each script does", wiring.scripts);
 }
 """

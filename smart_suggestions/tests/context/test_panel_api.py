@@ -1,5 +1,6 @@
 """The ingress panel's ctx/ API, driven over real HTTP, and the page itself."""
 import asyncio
+import json
 import re
 import shutil
 import socket
@@ -440,3 +441,58 @@ def test_panel_script_keeps_free_text_out_of_inline_handlers():
     memory = js[js.index("async function loadMemory"):js.index("async function loadProfile")]
     assert "onclick" not in memory
     assert 'data-key="${esc(s.key)}"' in memory and "addEventListener" in memory
+
+
+def render_profile(tmp_path, payload):
+    """Run loadProfile in node against a canned ctx/profile payload."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not on PATH")
+    script = page_script()
+    esc = re.search(r"^const esc = .*?;\n", script, re.S | re.M).group(0)
+    js = context_panel.CONTEXT_JS
+    path = tmp_path / "profile.js"
+    path.write_text(
+        esc + "const el = {};\nconst $ = () => el;\n"
+        f"const getJSON = async () => ({json.dumps(payload)});\n"
+        + js[js.index("async function loadProfile"):]
+        + "\nloadProfile().then(() => console.log(el.innerHTML));\n", encoding="utf-8")
+    done = subprocess.run([node, str(path)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_profile_tab_shows_wiring(tmp_path):
+    html = render_profile(tmp_path, {
+        "areas": [{"area": "Kitchen", "context": [], "actionable": [
+            {"entity_id": "light.kitchen", "name": "Kitchen <b>",
+             "members": ["light.a", "light.b"], "automated_by": ['Night "off"']},
+            {"entity_id": "switch.kettle", "name": "Kettle",
+             "members": [], "automated_by": []}]}],
+        "persons": ["person.jo"], "weather": None, "calendars": [],
+        "helpers": [{"entity_id": "input_boolean.guest", "name": "Guest <mode>"}],
+        "wiring": {"automations": ["Night off: <at 23:00> turns off light.kitchen"],
+                   "scripts": ["Movie time: dims light.kitchen"]},
+        "counts": {"actionable": 2, "context": 0, "groups": 1, "automations": 1},
+    })
+    assert "2 actionable" in html and ", 1 group, 1 automation." in html
+    assert 'title="light.a, light.b">group of 2</span>' in html
+    assert 'title="Night &quot;off&quot;">automated</span>' in html
+    assert html.count("group of") == 1 and html.count(">automated<") == 1
+    assert "<h2>Modes and helpers</h2>" in html and "Guest &lt;mode&gt;" in html
+    assert "<summary>What the house already does by itself (1)</summary>" in html
+    assert "<summary>What each script does (1)</summary>" in html
+    assert "&lt;at 23:00&gt;" in html and "Kitchen &lt;b&gt;" in html
+    assert "<b>" not in html and "<at" not in html and "<mode>" not in html
+
+
+def test_profile_tab_tolerates_older_payload(tmp_path):
+    html = render_profile(tmp_path, {
+        "areas": [{"area": "Hall", "context": [], "actionable": [
+            {"entity_id": "light.hall", "name": "Hall"}]}],
+        "persons": [], "weather": "weather.home", "calendars": [],
+        "counts": {"actionable": 1, "context": 0},
+    })
+    assert "1 actionable and" in html and "light.hall" in html
+    for absent in ("group", "automat", "Modes and helpers", "<details>"):
+        assert absent not in html

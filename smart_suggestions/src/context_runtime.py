@@ -3,6 +3,7 @@ logging. Phase 1 runs in shadow mode: cards are logged and reviewed in the
 panel, never published to the dashboard."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import random
@@ -13,6 +14,7 @@ from context_builder import (
     PROMPT_VERSION, build_prefix, build_snapshot, fingerprint,
 )
 from home_profile import HomeProfile, build_profile
+from home_wiring import parse_config
 from state_stream import Event
 from trigger_gate import TriggerGate
 
@@ -81,6 +83,7 @@ class ContextAI:
         self._last_refresh: datetime | None = None
         self._reflected_on = ""
         self._failures = 0
+        self._wiring_logged = ""
         self._paused_until: datetime | None = None
         self._daily_cap = int(opts.get("daily_call_cap", 80))
         self._budget = float(opts.get("monthly_budget_usd", 30))
@@ -106,6 +109,7 @@ class ContextAI:
             _LOGGER.warning("profile: registry fetch failed: %s", e)
             return False
         o = self._opts
+        wires = await self._fetch_wiring(devices or [], entities or [])
         self.profile = build_profile(
             areas or [], devices or [], entities or [], self._stream.get_states(),
             domains=self._domains, usage=self._usage,
@@ -114,13 +118,68 @@ class ContextAI:
             exclude_entities=set(o.get("profile_exclude_entities") or []),
             include_entities=set(o.get("profile_include_entities") or []),
             calendars=list(o.get("calendars") or []),
+            wires=wires,
         )
         self._stream.set_watch(self.profile.watch_ids)
         _LOGGER.info(
-            "profile: %d actionable, %d context entities across %d areas",
+            "profile: %d actionable, %d context entities across %d areas; "
+            "%d groups, %d automations and scripts, %d helpers",
             len(self.profile.actionable), len(self.profile.context),
-            len(self.profile.areas))
+            len(self.profile.areas), len(self.profile.groups),
+            len(self.profile.wires), len(self.profile.helpers))
+        wiring = self.profile.render_wiring()
+        if wiring != self._wiring_logged:
+            self._wiring_logged = wiring
+            groups = "\n".join(f"- {g}: {', '.join(m)}"
+                               for g, m in sorted(self.profile.groups.items()))
+            _LOGGER.info("home wiring as the model sees it:\n# Groups\n%s\n%s",
+                         groups or "(none)", wiring)
         return True
+
+    async def _fetch_wiring(self, devices: list[dict], entities: list[dict]) -> list:
+        """Read every automation and script config and reduce it to what it
+        watches and controls. A config that cannot be read keeps its name."""
+        states = self._stream.get_states()
+        device_entities: dict[str, list[str]] = {}
+        area_entities: dict[str, list[str]] = {}
+        device_area = {d["id"]: d.get("area_id") for d in devices}
+        for e in entities:
+            eid = e.get("entity_id")
+            if not eid or e.get("disabled_by") or e.get("entity_category"):
+                continue
+            if e.get("device_id"):
+                device_entities.setdefault(e["device_id"], []).append(eid)
+            area = e.get("area_id") or device_area.get(e.get("device_id"))
+            if area:
+                area_entities.setdefault(area, []).append(eid)
+        device_names = {d["id"]: d.get("name_by_user") or d.get("name") or "a device"
+                        for d in devices}
+        known = set(states)
+        targets = sorted(e for e in states if e.startswith(("automation.", "script.")))
+        sem = asyncio.Semaphore(8)
+
+        async def one(eid: str):
+            st = states.get(eid, {})
+            name = st.get("attributes", {}).get("friendly_name") or eid
+            kind = eid.split(".", 1)[0]
+            config = None
+            try:
+                async with sem:
+                    res = await self._stream.command(
+                        f"{kind}/config", timeout=15, entity_id=eid)
+                config = (res or {}).get("config")
+            except Exception as e:
+                _LOGGER.debug("wiring: no config for %s: %s", eid, e)
+            return parse_config(
+                eid, name, kind == "script" or st.get("state") == "on", config,
+                device_entities=device_entities, area_entities=area_entities,
+                device_names=device_names, known=known)
+
+        try:
+            return list(await asyncio.gather(*(one(e) for e in targets)))
+        except Exception:
+            _LOGGER.exception("wiring: could not read automations")
+            return self.profile.wires
 
     # ── prompt inputs ───────────────────────────────────────────────
 
