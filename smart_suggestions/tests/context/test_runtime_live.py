@@ -262,3 +262,35 @@ async def test_repeated_failures_pause_model_calls(tmp_path):
     ai._paused_until = datetime.now(UTC) - timedelta(seconds=1)   # pause over
     await ai.decide_once(force=True)
     assert len(engine.calls) == 4
+
+
+# ── pacing the daily allowance ────────────────────────────────────────
+
+async def test_pace_spreads_the_calls_left_over_the_rest_of_the_day(tmp_path):
+    ai, _, _, _ = await live(tmp_path, decision(), daily_call_cap=80)
+    tz = await ai._resolve_tz()
+    noon = datetime.now(tz).replace(hour=12, minute=0, second=0, microsecond=0)
+    gap, urgent = await ai.pace(noon)
+    # 12 hours and 80 calls left: one every 9 minutes on average.
+    assert gap == timedelta(minutes=4.5) and urgent == ai.gate.min_gap
+    late = noon.replace(hour=23, minute=50)
+    gap, urgent = await ai.pace(late)
+    assert gap == urgent == ai.gate.min_gap          # never below the minimum
+
+    ai._daily_cap = 4
+    gap, urgent = await ai.pace(noon)
+    assert gap == timedelta(hours=1.5) and urgent == timedelta(minutes=36)
+    ai._daily_cap = 0
+    assert (await ai.pace(noon))[0] >= timedelta(hours=24)
+
+
+async def test_routine_check_waits_its_turn_but_a_forced_one_does_not(tmp_path):
+    ai, _, engine, stream = await live(tmp_path, decision(), daily_call_cap=10)
+    await ai.decide_once("routine check", paced=True)
+    assert len(engine.calls) == 1                    # the first one of the day runs
+    stream.states["light.den_lamp"]["state"] = "on" \
+        if stream.states["light.den_lamp"]["state"] != "on" else "off"
+    out = await ai.decide_once("routine check", paced=True)
+    assert len(engine.calls) == 1 and out["status"].startswith("pacing")
+    await ai.decide_once("asked", force=True)
+    assert len(engine.calls) == 2

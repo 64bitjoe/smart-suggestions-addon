@@ -46,7 +46,7 @@ _OPTIONS_FILE = "/data/options.json"
 _CARD_SRC = "/app/card/smart-suggestions-card.js"
 _CARD_DST = "/config/www/smart-suggestions-card.js"
 _RECORDER_DB = "/config/home-assistant_v2.db"
-ADDON_VERSION = "4.4.0"  # keep in sync with config.yaml
+ADDON_VERSION = "4.5.0"  # keep in sync with config.yaml
 
 # Miners emit permissively; the ledger's adaptive lifecycle decides.
 MINE_MIN_OCCURRENCES = 2
@@ -184,7 +184,7 @@ class SmartSuggestionsAddon:
 
     async def heartbeat_once(self) -> None:
         if self._context.enabled:
-            await self._context.decide_once("routine check")
+            await self._context.decide_once("routine check", paced=True)
 
     async def _resolve_tz(self):
         """HA's local timezone; cached once known, system-local fallback."""

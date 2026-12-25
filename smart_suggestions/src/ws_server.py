@@ -303,7 +303,7 @@ class WSServer:
             "model": c._engine.model,
             "daily_cap": c._daily_cap, "budget": c._budget,
             "last_status": c.last_status,
-            "usage": await self._store.usage(datetime.now(timezone.utc)),
+            "usage": await self._store.usage(await c.local_now()),
         })
 
     async def _ctx_cards(self, request: web.Request) -> web.Response:

@@ -174,8 +174,9 @@ def test_triggers_inside_the_settle_window_merge_without_duplicates():
     note(g, "lock.front_door", "unlocked", "locked", at=NOW + 20 * S)
     note(g, "lock.front_door", "locked", "unlocked", at=NOW + 30 * S)   # repeat
     # The window runs from the first trigger; later ones do not push it back.
+    # The same lock changing again inside REPEAT_QUIET is not a new trigger.
     assert g.take_due(NOW + SETTLE) == (
-        ["Joe arrived home", "Front Door unlocked", "Front Door locked"], True)
+        ["Joe arrived home", "Front Door unlocked"], True)
 
 
 def test_a_new_window_opens_after_a_batch_is_taken():
@@ -244,10 +245,10 @@ def test_tier_b_out_of_order_timestamps():
     b_event(g, 1, NOW - 20 * M)                      # far too old: never counts
     b_event(g, 2, NOW + 5 * M - 2 * S, origin="device")   # slightly late: counts (2)
     assert g.take_due(NOW + 10 * M) is None
-    b_event(g, 3, NOW + 16 * M)                      # the two 1s have aged out
-    assert g.take_due(NOW + 20 * M) is None
-    b_event(g, 4, NOW + 16 * M - S)                  # late, but inside the window
-    triggers, _ = g.take_due(NOW + 17 * M)
+    b_event(g, 3, NOW + 26 * M)                      # the two 1s have aged out
+    assert g.take_due(NOW + 30 * M) is None
+    b_event(g, 4, NOW + 26 * M - S)                  # late, but inside the window
+    triggers, _ = g.take_due(NOW + 27 * M)
     assert triggers == ["Den Lamp on -> off", "Kitchen Main on -> off"]
 
 
@@ -351,7 +352,8 @@ def test_eight_triggers_fit():
     assert g.take_due(NOW) == ([f"r{i}" for i in range(MAX_TRIGGERS)], True)
 
 
-def test_overflow_keeps_tier_a_first_and_says_what_was_left_out():
+def test_overflow_keeps_tier_a_first_and_says_what_was_left_out(monkeypatch):
+    monkeypatch.setattr("trigger_gate.REPEAT_QUIET", timedelta(0))
     g = TriggerGate()
     for i in range(6):                               # 12 points: queues three times
         b_event(g, i, NOW + i * S)
@@ -394,3 +396,46 @@ def test_log_is_bounded():
         g.request(f"r{i}", NOW + i * S)
     assert len(g.log) == g.log.maxlen == 200
     assert g.log[-1]["name"] == "r499"
+
+
+# ── flapping devices and paced gaps ───────────────────────────────────
+
+def test_a_flapping_device_counts_once_per_quiet_period():
+    g = TriggerGate(min_gap_seconds=0)
+    note(g, "media_player.den_tv", "idle", "playing")
+    assert g.take_due(NOW + SETTLE) == (["Den TV started playing"], True)
+    note(g, "media_player.den_tv", "playing", "idle", at=NOW + 2 * M)
+    note(g, "media_player.den_tv", "idle", "playing", at=NOW + 4 * M)
+    assert g.take_due(NOW + 10 * M) is None
+    assert g.log[-1]["result"].startswith("ignored")
+    note(g, "media_player.den_tv", "playing", "idle", at=NOW + 25 * M)
+    assert g.take_due(NOW + 26 * M) == (["Den TV stopped"], True)
+
+
+def test_people_are_never_treated_as_flapping():
+    g = TriggerGate()
+    note(g, "person.joe", "not_home", "home")
+    note(g, "person.joe", "home", "not_home", at=NOW + 10 * S)
+    assert g.take_due(NOW + SETTLE) == (["Joe arrived home", "Joe left home"], True)
+
+
+def test_a_paced_gap_holds_triggers_until_it_has_passed():
+    g = TriggerGate(min_gap_seconds=180)
+    g.mark_decision(NOW)
+    b_event(g, 0, NOW + M)
+    b_event(g, 1, NOW + M)
+    assert g.waiting
+    assert g.take_due(NOW + 5 * M, 10 * M, 4 * M) is None     # ordinary: 10 min
+    note(g, "person.joe", "not_home", "home", at=NOW + 5 * M)
+    assert g.take_due(NOW + 3 * M + 59 * S, 10 * M, 4 * M) is None
+    triggers, must = g.take_due(NOW + 6 * M, 10 * M, 4 * M)   # urgent: 4 min
+    assert must and "Joe arrived home" in triggers and len(triggers) == 3
+    assert not g.waiting
+
+
+def test_a_paced_gap_is_never_shorter_than_the_minimum():
+    g = TriggerGate(min_gap_seconds=180)
+    g.mark_decision(NOW)
+    note(g, "person.joe", "not_home", "home", at=NOW)
+    assert g.take_due(NOW + 2 * M, timedelta(0), timedelta(0)) is None
+    assert g.take_due(NOW + 3 * M, timedelta(0), timedelta(0))

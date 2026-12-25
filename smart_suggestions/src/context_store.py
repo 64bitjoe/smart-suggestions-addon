@@ -414,8 +414,10 @@ class ContextStore:
         return d
 
     async def usage(self, now: datetime) -> dict:
-        """Calls today and estimated spend this calendar month (UTC)."""
-        now = now.astimezone(timezone.utc)
+        """Calls today and estimated spend this calendar month, with the day
+        and month starting at midnight in `now`'s own timezone."""
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
         day = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
         rows = await self._rows(

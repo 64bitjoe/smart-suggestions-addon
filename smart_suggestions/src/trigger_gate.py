@@ -16,6 +16,10 @@ SCORE_WINDOW = timedelta(minutes=10)
 SCORE_THRESHOLD = 4
 QUIET_BEFORE_FIRST_MOTION = timedelta(minutes=30)
 MAX_TRIGGERS = 8
+# One device flapping (a TV between playing and idle, a door on a windy day)
+# counts once per this long, not every time.
+REPEAT_QUIET = timedelta(minutes=20)
+_NEVER_QUIET = {"person", "sun", "alarm_control_panel"}
 _PLAYING = {"playing"}
 _NOT_PLAYING = {"off", "idle", "standby", "unavailable"}
 
@@ -37,6 +41,7 @@ class TriggerGate:
         self._scores: deque[tuple[datetime, int, str]] = deque()
         self._last_motion: dict[str, datetime] = {}
         self._last_decision: datetime | None = None
+        self._last_counted: dict[str, datetime] = {}
         self.log: deque[dict] = deque(maxlen=200)
 
     # ── classification ──────────────────────────────────────────────
@@ -103,6 +108,12 @@ class TriggerGate:
         if got is None:
             return
         tier, score, text = got
+        if ev.entity_id.split(".", 1)[0] not in _NEVER_QUIET:
+            last = self._last_counted.get(ev.entity_id)
+            if last is not None and timedelta(0) <= ev.ts - last < REPEAT_QUIET:
+                self._log(ev.ts, tier, text, "ignored (same device again so soon)")
+                return
+            self._last_counted[ev.entity_id] = ev.ts
         if tier == "A":
             self._queue(text, ev.ts, must_run=True)
             self._log(ev.ts, "A", text, "queued")
@@ -145,7 +156,21 @@ class TriggerGate:
 
     # ── output ──────────────────────────────────────────────────────
 
-    def take_due(self, now: datetime) -> tuple[list[str], bool] | None:
+    @property
+    def min_gap(self) -> timedelta:
+        return self._min_gap
+
+    @property
+    def last_decision(self) -> datetime | None:
+        return self._last_decision
+
+    @property
+    def waiting(self) -> bool:
+        """Triggers are queued and their settle window has a deadline."""
+        return self._fire_at is not None
+
+    def take_due(self, now: datetime, gap: timedelta | None = None,
+                 urgent_gap: timedelta | None = None) -> tuple[list[str], bool] | None:
         """(triggers, must_run) when it is time to decide, else None.
 
         Recent tier-B activity that has not reached the threshold rides
@@ -157,10 +182,15 @@ class TriggerGate:
         Taking a batch does not start the minimum gap; the caller calls
         `mark_decision` when it really makes a model call, so a batch that
         is skipped (nobody home, nothing changed) does not delay the next.
+
+        `gap` and `urgent_gap` (for a batch holding a tier-A trigger) let
+        the caller stretch the minimum gap to pace a daily allowance; the
+        triggers simply keep collecting until the gap has passed.
         """
         if self._fire_at is None or now < self._fire_at:
             return None
-        if self._last_decision and now - self._last_decision < self._min_gap:
+        need = (urgent_gap if self._must_run else gap) or self._min_gap
+        if self._last_decision and now - self._last_decision < max(need, self._min_gap):
             return None                  # too soon; keep collecting
         triggers, must = self._pending, self._must_run
         self._prune_scores(now)

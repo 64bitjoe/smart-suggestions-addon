@@ -163,16 +163,21 @@ class HAClient:
     async def push_sensor(self, entity_id: str, state: str, attributes: dict) -> None:
         if not self._session:
             return
-        try:
-            async with self._session.post(
-                f"{self._base}/states/{entity_id}",
-                json={"state": state, "attributes": attributes},
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                if resp.status not in (200, 201):
-                    _LOGGER.warning("push_sensor %s: HTTP %s", entity_id, resp.status)
-        except Exception as e:
-            _LOGGER.warning("push_sensor %s failed: %s", entity_id, e)
+        for attempt in (1, 2):
+            try:
+                async with self._session.post(
+                    f"{self._base}/states/{entity_id}",
+                    json={"state": state, "attributes": attributes},
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as resp:
+                    if resp.status not in (200, 201):
+                        _LOGGER.warning("push_sensor %s: HTTP %s", entity_id, resp.status)
+                    return
+            except Exception as e:
+                # A timeout has an empty message, so always name the error type.
+                if attempt == 2:
+                    _LOGGER.warning("push_sensor %s failed: %s %s",
+                                    entity_id, type(e).__name__, e)
 
     async def call_service(self, domain: str, service: str, entity_id: str,
                            data: dict | None = None) -> bool:

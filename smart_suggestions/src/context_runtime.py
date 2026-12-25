@@ -25,6 +25,8 @@ SENSOR_TOP = "sensor.smart_suggestions_top"
 REPUBLISH_EVERY = timedelta(minutes=10)   # REST-pushed sensors vanish on HA restart
 REFRESH_MIN_GAP = timedelta(seconds=60)
 EXPIRIES_BEFORE_COOLDOWN = 3
+PACE_NORMAL = 0.5    # ordinary triggers may spend at twice the even rate
+PACE_URGENT = 0.2    # arrivals, locks and the like at five times
 BREAKER_AFTER = 3                          # consecutive failed model calls
 BREAKER_PAUSE = timedelta(minutes=30)
 REPLAY_HIT_WINDOW = timedelta(minutes=15)
@@ -229,6 +231,27 @@ class ContextAI:
 
     # ── live (shadow) decisions ─────────────────────────────────────
 
+    async def local_now(self) -> datetime:
+        return datetime.now(timezone.utc).astimezone(await self._resolve_tz())
+
+    async def pace(self, now: datetime) -> tuple[timedelta, timedelta]:
+        """(gap for ordinary triggers, gap for urgent ones) that spreads the
+        calls left today over the hours left today.
+
+        The gaps are a fraction of "time left / calls left", so a busy spell
+        may spend faster than average but the allowance never runs dry
+        before midnight: every call spent makes the next gap longer."""
+        local = now.astimezone(await self._resolve_tz())
+        usage = await self._store.usage(local)
+        left = self._daily_cap - usage["calls_today"]
+        floor = self.gate.min_gap
+        if left <= 0:
+            return timedelta(hours=24), timedelta(hours=24)
+        midnight = (local + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        each = (midnight - local) / left
+        return max(floor, each * PACE_NORMAL), max(floor, each * PACE_URGENT)
+
     async def budget_block(self, now: datetime) -> str:
         """Why a call may not be made right now, or '' when it may."""
         if not self._engine.available:
@@ -236,7 +259,7 @@ class ContextAI:
         if self._paused_until and now < self._paused_until:
             return ("paused after repeated model-call failures until "
                     + self._paused_until.astimezone().strftime("%H:%M"))
-        usage = await self._store.usage(now)
+        usage = await self._store.usage(now.astimezone(await self._resolve_tz()))
         if usage["calls_today"] >= self._daily_cap:
             return f"daily cap of {self._daily_cap} calls reached"
         if usage["cost_month"] >= self._budget:
@@ -244,10 +267,11 @@ class ContextAI:
         return ""
 
     async def decide_once(self, trigger="routine check", force: bool = False,
-                          must_run: bool = False) -> dict:
+                          must_run: bool = False, paced: bool = False) -> dict:
         """Run one decision. `force` (a person asked) skips every check but the
         budget; `must_run` (a tier-A trigger) skips the nobody-home and
-        nothing-changed checks. Cards are published only in live mode."""
+        nothing-changed checks; `paced` (the routine check) waits its turn
+        behind the daily pacing. Cards are published only in live mode."""
         triggers = [trigger] if isinstance(trigger, str) else list(trigger)
         if not self.enabled and not force:
             return self._status("contextual AI is switched off")
@@ -264,7 +288,15 @@ class ContextAI:
             return self._status("nothing changed since the last decision")
         block = await self.budget_block(now_utc)
         if block:
-            return self._status(block)
+            return self._status(block, quiet=block == self.last_status)
+        last = self.gate.last_decision
+        if paced and last is not None:
+            gap, _ = await self.pace(now_utc)
+            if now_utc - last < gap:
+                return self._status(
+                    "pacing today's calls; next routine check after "
+                    + (last + gap).astimezone(now.tzinfo).strftime("%H:%M"),
+                    quiet=self.last_status.startswith("pacing"))
         self.gate.mark_decision(now_utc)
 
         prefix, prefix_hash = await self._prefix()
@@ -298,6 +330,15 @@ class ContextAI:
             prefix_hash=prefix_hash)
         if not result.error:
             self._last_fingerprint = fp
+            _LOGGER.info("context AI: decided on: %s", "; ".join(triggers)[:300])
+            for c in cards:
+                acts = ", ".join(f"{a['service']} {a['entity_id']}" for a in c["actions"])
+                _LOGGER.info("context AI: card [%s p%s] %s: %s | %s | why: %s%s",
+                             c["kind"], c["priority"], c["topic_key"], c["title"],
+                             c["body"], c["reason"], f" | does: {acts}" if acts else "")
+            for rej in rejections:
+                _LOGGER.info("context AI: rejected %s: %s",
+                             rej["topic_key"] or "(no topic)", rej["reason"])
         if self.mode == "live" and result.decision is not None:
             if retire:
                 await self._store.retire_topics(retire, now_ts, "no longer applies")
@@ -365,7 +406,11 @@ class ContextAI:
         """Polled every few seconds: run a decision when the gate says so."""
         if not self.enabled:
             return
-        due = self.gate.take_due(datetime.now(timezone.utc))
+        if not self.gate.waiting:
+            return
+        now = datetime.now(timezone.utc)
+        gap, urgent = await self.pace(now)
+        due = self.gate.take_due(now, gap, urgent)
         if due:
             triggers, must_run = due
             await self.decide_once(triggers, must_run=must_run)
@@ -490,9 +535,10 @@ class ContextAI:
                 "in a row (last: %s)", BREAKER_PAUSE.seconds // 60,
                 BREAKER_AFTER, result.error)
 
-    def _status(self, text: str, **extra) -> dict:
+    def _status(self, text: str, quiet: bool = False, **extra) -> dict:
+        # A block that has not changed (cap reached, pacing) is said once.
+        _LOGGER.log(logging.DEBUG if quiet else logging.INFO, "context AI: %s", text)
         self.last_status = text
-        _LOGGER.info("context AI: %s", text)
         return {"status": text, **extra}
 
     # ── replay against recorder history ─────────────────────────────

@@ -33,6 +33,10 @@ class FakeContext:
         self.actions, self.decides, self.replays, self.reflects = [], [], [], 0
         self.action_ok = True
 
+    async def local_now(self):
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc)
+
     async def handle_card_action(self, data):
         self.actions.append(data)
         return self.action_ok
