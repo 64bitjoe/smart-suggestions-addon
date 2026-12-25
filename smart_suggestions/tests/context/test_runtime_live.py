@@ -294,3 +294,44 @@ async def test_routine_check_waits_its_turn_but_a_forced_one_does_not(tmp_path):
     assert len(engine.calls) == 1 and out["status"].startswith("pacing")
     await ai.decide_once("asked", force=True)
     assert len(engine.calls) == 2
+
+
+# ── the model chosen in the panel ─────────────────────────────────────
+
+async def test_model_chosen_in_the_panel_survives_a_restart(tmp_path):
+    ai, store, engine, _ = await live(tmp_path, decision())
+
+    async def list_models():
+        return [{"id": "claude-sonnet-5-5", "usable": True},
+                {"id": "claude-haiku-4-5", "usable": False}], ""
+    engine.list_models = list_models
+    before = engine.model
+    assert await ai.set_model("gpt-9")                       # not supported here
+    assert await ai.set_model("claude-opus-5")               # not on this key
+    assert engine.model == before
+    assert await ai.set_model("claude-sonnet-5-5") == ""
+    assert engine.model == "claude-sonnet-5-5"
+    assert (await ai.models())["current"] == "claude-sonnet-5-5"
+
+    engine.model = before                                    # as after a restart
+    await ai.load_settings()
+    assert engine.model == "claude-sonnet-5-5"
+
+
+async def test_listing_models_marks_the_ones_this_add_on_can_use():
+    from types import SimpleNamespace
+    from decision_engine import DecisionEngine
+
+    class Models:
+        async def list(self, limit=100):
+            return SimpleNamespace(data=[
+                SimpleNamespace(id="claude-haiku-4-5", display_name="Claude Haiku 4.5"),
+                SimpleNamespace(id="claude-haiku-5-5", display_name="Claude Haiku 5.5"),
+                SimpleNamespace(id="claude-opus-5-5", display_name="Claude Opus 5.5")])
+
+    models, error = await DecisionEngine(SimpleNamespace(models=Models())).list_models()
+    assert error == ""
+    assert [(m["id"], m["usable"]) for m in models] == [
+        ("claude-opus-5-5", True), ("claude-haiku-5-5", True), ("claude-haiku-4-5", False)]
+    assert models[0]["price_in"] == 4.0 and models[2]["price_in"] is None
+    assert await DecisionEngine(None).list_models() == ([], "no API key configured")

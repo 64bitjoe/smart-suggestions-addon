@@ -79,6 +79,10 @@ CREATE TABLE IF NOT EXISTS notes (
     created REAL NOT NULL,
     updated REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,            -- choices made in the panel
+    value TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_cards_decision ON cards(decision_id);
 CREATE INDEX IF NOT EXISTS idx_outcomes_card ON outcomes(card_id);
 CREATE INDEX IF NOT EXISTS idx_decisions_ts ON decisions(ts);
@@ -105,6 +109,22 @@ class ContextStore:
             if "prefix_hash" not in cols:
                 await db.execute(
                     "ALTER TABLE decisions ADD COLUMN prefix_hash TEXT")
+            await db.commit()
+
+    async def get_setting(self, key: str) -> str | None:
+        rows = await self._rows("SELECT value FROM settings WHERE key = ?", (key,))
+        return rows[0]["value"] if rows else None
+
+    async def set_setting(self, key: str, value: str | None) -> None:
+        """Store a panel choice; None removes it (back to the add-on option)."""
+        async with aiosqlite.connect(self._path) as db:
+            if value is None:
+                await db.execute("DELETE FROM settings WHERE key = ?", (key,))
+            else:
+                await db.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, value))
             await db.commit()
 
     async def save_prefix(self, prefix_hash: str, text: str, now: float) -> None:

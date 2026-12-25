@@ -14,15 +14,29 @@ _LOGGER = logging.getLogger(__name__)
 MAX_TOKENS = 4000
 # USD per million tokens: (input, output, cache read). Used only for the
 # spend estimate shown in the panel and the budget stop.
+# These are also the only models the panel offers: each takes the request
+# this engine sends (effort, structured output, one-hour cache).
 PRICES = {
+    "claude-fable-5-2": (8.00, 40.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
+    "claude-opus-5": (5.00, 25.00, 0.50),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
+    "claude-sonnet-5": (2.00, 10.00, 0.20),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
+}
+MODEL_NOTES = {
+    "claude-fable-5-2": "Most capable, and the most expensive.",
+    "claude-opus-5-5": "Best judgment for the price.",
+    "claude-opus-5": "Older Opus; costs more than Opus 5.5.",
+    "claude-sonnet-5-5": "Half the cost of Opus 5.5; good for everyday use.",
+    "claude-sonnet-5": "Older Sonnet.",
+    "claude-haiku-5-5": "Very cheap; more likely to miss context.",
 }
 CACHE_WRITE_1H = 2.0   # multiplier on the input price
 # Models whose safety classifiers can decline a request and that support a
 # server-side fallback to another model.
-_FALLBACK_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5"}
+_FALLBACK_MODELS = {"claude-fable-5-2", "claude-opus-5-5", "claude-opus-5",
+                    "claude-sonnet-5-5"}
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
@@ -63,6 +77,30 @@ class DecisionEngine:
     @property
     def available(self) -> bool:
         return self._client is not None
+
+    async def list_models(self) -> tuple[list[dict], str]:
+        """(models this API key can use, error). Each: id, name, usable, and
+        for usable ones the price per million tokens and a short note."""
+        if self._client is None:
+            return [], "no API key configured"
+        try:
+            page = await self._client.models.list(limit=100)
+        except anthropic.AuthenticationError:
+            return [], "API key rejected"
+        except anthropic.APIError as e:
+            return [], f"could not list models: {type(e).__name__}"
+        out = []
+        for m in page.data:
+            price = PRICES.get(m.id)
+            out.append({
+                "id": m.id, "name": getattr(m, "display_name", "") or m.id,
+                "usable": price is not None,
+                "price_in": price[0] if price else None,
+                "price_out": price[1] if price else None,
+                "note": MODEL_NOTES.get(m.id, ""),
+            })
+        out.sort(key=lambda m: (not m["usable"], -(m["price_in"] or 0), m["id"]))
+        return out, ""
 
     async def decide(self, prefix: str, snapshot: str, model: str | None = None) -> EngineResult:
         return await self.ask(prefix, snapshot, Decision, model)

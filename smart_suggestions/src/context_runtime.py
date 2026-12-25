@@ -13,6 +13,7 @@ from card_validator import validate
 from context_builder import (
     PROMPT_VERSION, build_prefix, build_snapshot, fingerprint,
 )
+from decision_engine import PRICES
 from home_profile import HomeProfile, build_profile
 from home_wiring import parse_config
 from state_stream import Event
@@ -25,6 +26,7 @@ SENSOR_TOP = "sensor.smart_suggestions_top"
 REPUBLISH_EVERY = timedelta(minutes=10)   # REST-pushed sensors vanish on HA restart
 REFRESH_MIN_GAP = timedelta(seconds=60)
 EXPIRIES_BEFORE_COOLDOWN = 3
+MODELS_CACHE = timedelta(minutes=10)
 PACE_NORMAL = 0.5    # ordinary triggers may spend at twice the even rate
 PACE_URGENT = 0.2    # arrivals, locks and the like at five times
 BREAKER_AFTER = 3                          # consecutive failed model calls
@@ -93,6 +95,7 @@ class ContextAI:
         self._usage: dict[str, int] = {}
         self._last_fingerprint = ""
         self._replay_running = False
+        self._models: tuple[datetime, list[dict]] | None = None
         self.last_status = "not yet run"
 
     # ── profile ─────────────────────────────────────────────────────
@@ -230,6 +233,38 @@ class ContextAI:
         return sorted(lines)[:10]
 
     # ── live (shadow) decisions ─────────────────────────────────────
+
+    # ── model choice (made in the panel, kept in the database) ──────
+
+    async def load_settings(self) -> None:
+        """Apply choices made in the panel; they win over the add-on options."""
+        self._option_model = self._engine.model
+        chosen = await self._store.get_setting("decision_model")
+        if chosen and chosen in PRICES:
+            self._engine.model = chosen
+            _LOGGER.info("context AI: using %s (chosen in the panel)", chosen)
+
+    async def models(self) -> dict:
+        now = datetime.now(timezone.utc)
+        if self._models is None or now - self._models[0] > MODELS_CACHE:
+            models, error = await self._engine.list_models()
+            if error:
+                return {"models": [], "error": error, "current": self._engine.model}
+            self._models = (now, models)
+        return {"models": self._models[1], "error": "", "current": self._engine.model,
+                "from_options": getattr(self, "_option_model", self._engine.model)}
+
+    async def set_model(self, model: str) -> str:
+        """Switch the decision model. Returns '' or why it was refused."""
+        if model not in PRICES:
+            return "that model is not supported by this add-on"
+        listed = (await self.models())["models"]
+        if listed and model not in {m["id"] for m in listed}:
+            return "this API key cannot use that model"
+        self._engine.model = model
+        await self._store.set_setting("decision_model", model)
+        _LOGGER.info("context AI: model changed to %s in the panel", model)
+        return ""
 
     async def local_now(self) -> datetime:
         return datetime.now(timezone.utc).astimezone(await self._resolve_tz())

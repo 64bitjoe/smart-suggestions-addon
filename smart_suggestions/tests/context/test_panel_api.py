@@ -33,6 +33,16 @@ class FakeContext:
         self.actions, self.decides, self.replays, self.reflects = [], [], [], 0
         self.action_ok = True
 
+    async def models(self):
+        return {"models": [{"id": "claude-sonnet-5-5", "usable": True}], "error": "",
+                "current": self._engine.model}
+
+    async def set_model(self, model):
+        if model != "claude-sonnet-5-5":
+            return "that model is not supported by this add-on"
+        self.model_set = getattr(self, "model_set", []) + [model]
+        return ""
+
     async def local_now(self):
         from datetime import datetime, timezone
         return datetime.now(timezone.utc)
@@ -401,8 +411,9 @@ async def test_page_is_served_with_every_placeholder_filled(panel):
         html = await r.text()
         assert r.status == 200 and r.content_type == "text/html"
     assert "/*CTX" not in html and "<!--CTX" not in html
-    for needle in ('data-tab="cards"', 'data-tab="memory"', 'id="tab-cards"',
-                   'id="tab-memory"', 'id="trig-rows"', "Reflect now", "loadMemory"):
+    for needle in ('data-tab="suggestions"', 'data-tab="teach"', 'id="tab-suggestions"',
+                   'id="tab-teach"', 'id="tab-settings"', 'id="trig-rows"', 'id="models"',
+                   'id="logs"', 'id="zones"', "loadMemory"):
         assert needle in html
     assert "Shadow cards" not in html
 
@@ -431,7 +442,8 @@ def test_page_urls_stay_relative_for_ingress():
     routes = {"ctx/status", "ctx/cards", "ctx/rate", "ctx/decisions", "ctx/decision",
               "ctx/profile", "ctx/replays", "ctx/decide", "ctx/replay", "ctx/triggers",
               "ctx/card_action", "ctx/memory", "ctx/note", "ctx/note_delete",
-              "ctx/note_pin", "ctx/suppression_clear", "ctx/reflect"}
+              "ctx/note_pin", "ctx/suppression_clear", "ctx/reflect",
+              "ctx/models", "ctx/model"}
     assert routes <= {u.split("?")[0] for u in urls}
 
 
@@ -439,9 +451,7 @@ def test_panel_script_keeps_free_text_out_of_inline_handlers():
     """Inline handlers only ever carry integer ids; note text and topic keys
     travel in escaped data-* attributes read by addEventListener."""
     js = context_panel.CONTEXT_JS
-    assert set(re.findall(r"onclick=\"(\w+)\(", js)) == {
-        "rate", "runCard", "dismissCard", "showDecision"}
-    assert "onclick='" not in js
+    assert "onclick" not in js
     memory = js[js.index("async function loadMemory"):js.index("async function loadProfile")]
     assert "onclick" not in memory
     assert 'data-key="${esc(s.key)}"' in memory and "addEventListener" in memory
@@ -458,6 +468,7 @@ def render_profile(tmp_path, payload):
     path = tmp_path / "profile.js"
     path.write_text(
         esc + "const el = {};\nconst $ = () => el;\n"
+        'const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");\n'
         f"const getJSON = async () => ({json.dumps(payload)});\n"
         + js[js.index("async function loadProfile"):]
         + "\nloadProfile().then(() => console.log(el.innerHTML));\n", encoding="utf-8")
@@ -479,15 +490,17 @@ def test_profile_tab_shows_wiring(tmp_path):
                    "scripts": ["Movie time: dims light.kitchen"]},
         "counts": {"actionable": 2, "context": 0, "groups": 1, "automations": 1},
     })
-    assert "2 actionable" in html and ", 1 group, 1 automation." in html
-    assert 'title="light.a, light.b">group of 2</span>' in html
-    assert 'title="Night &quot;off&quot;">automated</span>' in html
-    assert html.count("group of") == 1 and html.count(">automated<") == 1
-    assert "<h2>Modes and helpers</h2>" in html and "Guest &lt;mode&gt;" in html
-    assert "<summary>What the house already does by itself (1)</summary>" in html
+    assert "control <b>2</b> things" in html
+    assert "1 automation and 1 group." in html
+    assert "<h2>Already handled by your automations</h2>" in html
+    assert "Kitchen · Night &quot;off&quot;" in html
+    assert 'title="light.a, light.b">2 members</span>' in html
+    assert html.count(">automated<") == 1 and html.count("members<") == 1
+    assert "<h2>Modes it takes into account</h2>" in html and "Guest &lt;mode&gt;" in html
+    assert "<summary>Everything your automations do, as it reads them (1)</summary>" in html
     assert "<summary>What each script does (1)</summary>" in html
     assert "&lt;at 23:00&gt;" in html and "Kitchen &lt;b&gt;" in html
-    assert "<b>" not in html and "<at" not in html and "<mode>" not in html
+    assert "Kitchen <b>" not in html and "<at" not in html and "<mode>" not in html
 
 
 def test_profile_tab_tolerates_older_payload(tmp_path):
@@ -497,6 +510,21 @@ def test_profile_tab_tolerates_older_payload(tmp_path):
         "persons": [], "weather": "weather.home", "calendars": [],
         "counts": {"actionable": 1, "context": 0},
     })
-    assert "1 actionable and" in html and "light.hall" in html
-    for absent in ("group", "automat", "Modes and helpers", "<details>"):
+    assert "control <b>1</b> things" in html and "light.hall" in html
+    for absent in ("Groups it treats", "Already handled", "Modes it takes", "automation"):
         assert absent not in html
+
+
+# ── choosing the model ────────────────────────────────────────────────
+
+async def test_models_are_listed_and_one_can_be_chosen(panel):
+    status, body = await panel.get("ctx/models")
+    assert status == 200 and body["current"] == "claude-haiku-5-5"
+    assert [m["id"] for m in body["models"]] == ["claude-sonnet-5-5"]
+    status, body = await panel.post("ctx/model", {"model": "claude-sonnet-5-5"})
+    assert status == 200 and body == {"ok": True, "error": ""}
+    assert panel.ctx.model_set == ["claude-sonnet-5-5"]
+    status, body = await panel.post("ctx/model", {"model": "gpt-9"})
+    assert status == 400 and not body["ok"] and body["error"]
+    status, _ = await panel.post("ctx/model", {})
+    assert status == 400

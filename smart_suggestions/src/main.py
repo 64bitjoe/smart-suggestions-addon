@@ -46,7 +46,7 @@ _OPTIONS_FILE = "/data/options.json"
 _CARD_SRC = "/app/card/smart-suggestions-card.js"
 _CARD_DST = "/config/www/smart-suggestions-card.js"
 _RECORDER_DB = "/config/home-assistant_v2.db"
-ADDON_VERSION = "4.5.0"  # keep in sync with config.yaml
+ADDON_VERSION = "4.6.0"  # keep in sync with config.yaml
 
 # Miners emit permissively; the ledger's adaptive lifecycle decides.
 MINE_MIN_OCCURRENCES = 2
@@ -494,6 +494,7 @@ class SmartSuggestionsAddon:
         if purged:
             _LOGGER.info("Purged %d junk ledger rows", purged)
         await self._context_store.init()
+        await self._context.load_settings()
         self._install_card()
 
         self._ws_server.register_action_handler(self._on_action)
