@@ -245,6 +245,9 @@ class WSServer:
     def register_context(self, context, store) -> None:
         self._context, self._store = context, store
 
+    def register_mcp(self, mcp) -> None:
+        self._mcp = mcp
+
     def register_action_handler(self, cb) -> None:
         self._action_handler = cb
 
@@ -279,7 +282,8 @@ class WSServer:
         app.router.add_post("/ctx/reflect", self._ctx_reflect)
         app.router.add_get("/ctx/models", self._ctx_models)
         app.router.add_post("/ctx/model", self._ctx_model)
-        self._runner = web.AppRunner(app)
+        app.router.add_get("/ctx/mcp", self._ctx_mcp)
+        self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "0.0.0.0", self._port)
         await site.start()
@@ -413,6 +417,12 @@ class WSServer:
         error = await self._context.set_model(model)
         return web.json_response({"ok": not error, "error": error},
                                  status=400 if error else 200)
+
+    async def _ctx_mcp(self, request: web.Request) -> web.Response:
+        mcp = getattr(self, "_mcp", None)
+        if mcp is None:
+            return web.json_response({"enabled": False})
+        return web.json_response({"enabled": True, "port": mcp.port, "token": mcp.token})
 
     async def _ctx_profile(self, request: web.Request) -> web.Response:
         return web.json_response(self._context.profile.to_dict())

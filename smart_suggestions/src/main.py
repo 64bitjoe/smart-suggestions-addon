@@ -34,6 +34,7 @@ from model_router import ModelRouter
 from pattern_ledger import PatternLedger
 from publisher import Publisher, build_payload
 from state_stream import StateStream
+from mcp_server import McpServer
 from ws_server import WSServer
 
 logging.basicConfig(
@@ -46,7 +47,7 @@ _OPTIONS_FILE = "/data/options.json"
 _CARD_SRC = "/app/card/smart-suggestions-card.js"
 _CARD_DST = "/config/www/smart-suggestions-card.js"
 _RECORDER_DB = "/config/home-assistant_v2.db"
-ADDON_VERSION = "4.6.0"  # keep in sync with config.yaml
+ADDON_VERSION = "4.7.0"  # keep in sync with config.yaml
 
 # Miners emit permissively; the ledger's adaptive lifecycle decides.
 MINE_MIN_OCCURRENCES = 2
@@ -500,6 +501,11 @@ class SmartSuggestionsAddon:
         self._ws_server.register_action_handler(self._on_action)
         self._ws_server.register_context(self._context, self._context_store)
         await self._ws_server.start()
+        if self._opts.get("mcp_enabled", True):
+            self._mcp = McpServer(self._context, self._context_store,
+                                  version=ADDON_VERSION)
+            await self._mcp.start()
+            self._ws_server.register_mcp(self._mcp)
 
         log_handler = _WSLogHandler(self._ws_server)
         log_handler.setFormatter(logging.Formatter("%(name)s: %(message)s"))

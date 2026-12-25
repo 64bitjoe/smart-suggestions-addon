@@ -1,5 +1,5 @@
 name: Smart Suggestions
-version: "4.6.0"
+version: "4.7.0"
 slug: smart_suggestions
 description: Learns your habits from HA history and offers one-tap actions, automations, and waste alerts
 url: https://github.com/64bitjoe/smart-suggestions-addon
@@ -16,6 +16,10 @@ panel_icon: "mdi:lightbulb-on-outline"
 panel_title: "Smart Suggestions"
 homeassistant_api: true
 auth_api: true
+ports:
+  8098/tcp: 8098
+ports_description:
+  8098/tcp: MCP server, so Claude apps can talk to Smart Suggestions
 map:
   - config:rw
 options:
@@ -46,6 +50,7 @@ options:
   profile_include_entities: []
   calendars: []
   household_notes: []
+  mcp_enabled: true
   domains:
     - light
     - switch
@@ -89,5 +94,6 @@ schema:
     - str
   household_notes:
     - str
+  mcp_enabled: bool?
   domains:
     - str

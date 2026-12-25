@@ -147,6 +147,8 @@ CONTEXT_SETTINGS = r"""
   <div id="models"></div>
   <div class="row"><button class="pri" id="model-save" disabled>Use this model</button>
     <span class="note" id="model-status" style="margin:0"></span></div>
+  <h2>Use it from Claude</h2>
+  <div id="mcp"></div>
   <h2>Limits</h2>
   <div class="note" id="limits"></div>
   <details><summary>Test it on past days</summary>
@@ -365,7 +367,28 @@ async function runReplay() {
     samples: +$("rp-samples").value, model: $("rp-model").value || null});
   $("rp-status").textContent = (r.status || "") + " Progress shows in the log below; reopen Settings when it finishes.";
 }
+async function loadMcp() {
+  const m = await getJSON("ctx/mcp");
+  if (!m.enabled) {
+    $("mcp").innerHTML = `<div class="note">Switched off. Turn on <code>mcp_enabled</code> in the
+      add-on's Configuration tab to let Claude apps talk to Smart Suggestions.</div>`;
+    return;
+  }
+  const url = `http://${location.hostname}:${Number(m.port)}/mcp/${m.token}`;
+  $("mcp").innerHTML = `<div class="note">Smart Suggestions has its own connector (an MCP server),
+      so Claude can list suggestions, act on them, explain them, take notes and change the model.
+      The address below contains a secret: anyone who has it can use those tools, so treat it
+      like a password.</div>
+    <div class="note"><b>Claude Code</b>, on a computer on your home network:</div>
+    <pre>claude mcp add --transport http smart-suggestions ${esc(url)}</pre>
+    <div class="note"><b>Claude apps (claude.ai, desktop, phone)</b>: these connect from the
+      internet, so the address must be reachable from outside over HTTPS. Point your tunnel or
+      reverse proxy at port ${Number(m.port)} of this machine, then in Claude open Settings,
+      Connectors, Add custom connector and enter <code>https://your-address/mcp/</code>
+      followed by the secret at the end of the line above.</div>`;
+}
 async function loadSettings() {
+  loadMcp();
   loadModels();
   loadReplay();
   const s = await getJSON("ctx/status");
